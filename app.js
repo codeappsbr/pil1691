@@ -1,0 +1,1300 @@
+/**
+ * Controle de Veículo - Grupo R Carvalho
+ * Classic 2015 1.0
+ * Fluxo unificado: registrar nova saída encerra automaticamente a saída anterior
+ * (se houver) no histórico/Google Sheets usando o novo KM do painel.
+ */
+
+(() => {
+  'use strict';
+
+  const STORAGE_KEY = 'grc_controle_veiculo_v1';
+  const SHEETS_TIMEOUT_MS = 15000;
+
+  const defaultConfig = {
+    sheetsUrl: 'https://script.google.com/macros/s/AKfycbxuevJD-JO-XWegvPUrVL4JO5YQ6U0r6NcifKLiKVej2YW1NeNSh55yLDMiKJ872tpCXQ/exec',
+    baseAddress: '',
+    empresa: 'Grupo R Carvalho',
+    veiculo: 'Classic 2015 1.0',
+    placa: '',
+    modo: 'auto', // auto | local | sheets
+    kmAtual: 0,
+    kmUltimaTrocaOleo: 0,
+    intervaloOleoKm: 10000,
+    dataUltimaTrocaOleo: '',
+    intervaloOleoMeses: 6,
+    kmUltimaRevisao: 0,
+    intervaloRevisaoKm: 10000,
+    dataUltimaRevisao: '',
+    intervaloRevisaoMeses: 12,
+    alertaAntecedenciaKm: 500,
+    alertaAntecedenciaDias: 15
+  };
+
+  const defaultData = () => ({
+    drivers: [],
+    trips: [],
+    maintenances: [],
+    fines: [],
+    config: { ...defaultConfig }
+  });
+
+  let db = loadLocal();
+
+  // -------------------- Utilitários --------------------
+  const $ = (id) => document.getElementById(id);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  function uid(prefix = 'id') {
+    return prefix + '_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+  }
+
+  function todayISO() {
+    const d = new Date();
+    const off = d.getTimezoneOffset();
+    return new Date(d.getTime() - off * 60000).toISOString().slice(0, 10);
+  }
+
+  function nowTimeHM() {
+    const d = new Date();
+    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  }
+
+  function sanitizeTimeHM(v) {
+    const m = String(v || '').match(/(\d{2}):(\d{2})/);
+    return m ? `${m[1]}:${m[2]}` : nowTimeHM();
+  }
+
+  function toNumber(v) {
+    if (v === null || v === undefined || v === '') return 0;
+    const raw = String(v).trim().replace(/\s+/g, '');
+    const normalized = /^\d{1,3}(\.\d{3})+$/.test(raw) ? raw.replace(/\./g, '') : raw.replace(',', '.');
+    const n = Number(normalized);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  function fmtKm(v) {
+    return toNumber(v).toLocaleString('pt-BR', { minimumFractionDigits: 0, maximumFractionDigits: 1 });
+  }
+
+  function fmtKmUnit(v) {
+    return fmtKm(v) + ' km';
+  }
+
+  function fmtMoney(v) {
+    return toNumber(v).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  }
+
+  function fmtDateBR(iso) {
+    if (!iso) return '—';
+    const p = String(iso).slice(0, 10).split('-');
+    return p.length === 3 ? `${p[2]}/${p[1]}/${p[0]}` : iso;
+  }
+
+  function fmtDateTimeBR(isoDate, time) {
+    if (!isoDate) return '—';
+    return fmtDateBR(isoDate) + (time ? ' ' + time : '');
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function parseDateTime(isoDate, time) {
+    if (!isoDate) return null;
+    const t = /^\d{2}:\d{2}/.test(time || '') ? time.slice(0, 5) : '00:00';
+    const d = new Date(`${isoDate}T${t}:00`);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  function daysBetween(fromISO, toISO) {
+    const a = parseDateTime(fromISO, '00:00');
+    const b = parseDateTime(toISO, '00:00');
+    if (!a || !b) return null;
+    return Math.round((b - a) / 86400000);
+  }
+
+  function addMonths(isoDate, months) {
+    if (!isoDate || !months) return '';
+    const d = new Date(isoDate + 'T00:00:00');
+    if (Number.isNaN(d.getTime())) return '';
+    d.setMonth(d.getMonth() + Number(months));
+    const off = d.getTimezoneOffset();
+    return new Date(d.getTime() - off * 60000).toISOString().slice(0, 10);
+  }
+
+  function normalizeStr(s) {
+    return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  }
+
+  function toast(message, type = 'info') {
+    const container = $('toastContainer');
+    if (!container) return;
+    const el = document.createElement('div');
+    el.className = `toast ${type}`;
+    el.textContent = message;
+    container.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = '0';
+      el.style.transform = 'translateY(6px)';
+      setTimeout(() => el.remove(), 180);
+    }, 3200);
+  }
+
+  function confirmAction(message) {
+    return window.confirm(message);
+  }
+
+  // -------------------- Persistência local --------------------
+  function loadLocal() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return defaultData();
+      const parsed = JSON.parse(raw);
+      return {
+        drivers: Array.isArray(parsed.drivers) ? parsed.drivers : [],
+        trips: Array.isArray(parsed.trips) ? parsed.trips : [],
+        maintenances: Array.isArray(parsed.maintenances) ? parsed.maintenances : [],
+        fines: Array.isArray(parsed.fines) ? parsed.fines : [],
+        config: { ...defaultConfig, ...(parsed.config || {}) }
+      };
+    } catch (e) {
+      console.warn('Erro ao carregar dados locais:', e);
+      return defaultData();
+    }
+  }
+
+  function saveLocal() {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+  }
+
+  function setAndPersist(mutator) {
+    mutator(db);
+    saveLocal();
+    refreshAll();
+  }
+
+  // -------------------- Google Sheets (Apps Script) --------------------
+  function getSheetsUrl() {
+    return (db.config.sheetsUrl || '').trim();
+  }
+
+  function sheetsEnabled() {
+    const mode = db.config.modo || 'auto';
+    if (mode === 'local') return false;
+    return !!getSheetsUrl();
+  }
+
+  async function fetchWithTimeout(url, options = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SHEETS_TIMEOUT_MS);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        throw new Error('Tempo esgotado ao conectar com o Google Sheets.');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function sheetsRequest(payload) {
+    const url = getSheetsUrl();
+    if (!url) throw new Error('URL do Apps Script não configurada.');
+    const res = await fetchWithTimeout(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(payload)
+    });
+    const text = await res.text();
+    let data;
+    try { data = JSON.parse(text); } catch { throw new Error('Resposta inválida do Apps Script.'); }
+    if (!res.ok || data.ok === false) throw new Error(data.error || ('Erro HTTP ' + res.status));
+    return data;
+  }
+
+  async function sheetsPing() {
+    const url = getSheetsUrl();
+    if (!url) throw new Error('URL não configurada.');
+    const sep = url.includes('?') ? '&' : '?';
+    const res = await fetchWithTimeout(`${url}${sep}action=ping&_=${Date.now()}`, { method: 'GET', cache: 'no-store' });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || 'Falha no ping.');
+    return data;
+  }
+
+  async function syncToSheets(action, sheet, record) {
+    if (!sheetsEnabled()) return { skipped: true };
+    return sheetsRequest({ action, sheet, record });
+  }
+
+  async function syncDeleteToSheets(sheet, id) {
+    if (!sheetsEnabled()) return { skipped: true };
+    return sheetsRequest({ action: 'delete', sheet, id });
+  }
+
+  async function pushAllToSheets() {
+    if (!getSheetsUrl()) throw new Error('Configure a URL do Apps Script primeiro.');
+    return sheetsRequest({
+      action: 'syncAll',
+      data: {
+        Motoristas: db.drivers,
+        Saidas: db.trips,
+        Manutencoes: db.maintenances,
+        Multas: db.fines,
+        Config: [{ ...db.config, atualizadoEm: new Date().toISOString() }]
+      }
+    });
+  }
+
+  async function pullFromSheets() {
+    if (!getSheetsUrl()) throw new Error('Configure a URL do Apps Script primeiro.');
+    const url = getSheetsUrl();
+    const sep = url.includes('?') ? '&' : '?';
+    const res = await fetchWithTimeout(`${url}${sep}action=listAll&_=${Date.now()}`, { method: 'GET', cache: 'no-store' });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || 'Falha ao carregar planilha.');
+    return data.data || {};
+  }
+
+  function asBool(v, def = true) {
+    if (typeof v === 'boolean') return v;
+    const s = String(v ?? '').trim().toLowerCase();
+    if (['true', '1', 'sim'].includes(s)) return true;
+    if (['false', '0', 'nao', 'não'].includes(s)) return false;
+    return def;
+  }
+  function asStr(v) { return v === null || v === undefined ? '' : String(v); }
+  function asNum(v) {
+    if (v === '' || v === null || v === undefined) return '';
+    const n = toNumber(v);
+    return Number.isFinite(n) ? n : '';
+  }
+  function hasVal(v) { return v !== '' && v !== null && v !== undefined; }
+
+  function normalizeSheetDate(v) {
+    if (!hasVal(v)) return '';
+    const s = String(v).trim();
+    if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+    const m = s.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+    if (m) return `${m[3]}-${m[2]}-${m[1]}`;
+    const d = new Date(s);
+    if (!Number.isNaN(d.getTime()) && s.includes('T')) {
+      const off = d.getTimezoneOffset();
+      return new Date(d.getTime() - off * 60000).toISOString().slice(0, 10);
+    }
+    return s;
+  }
+
+  function normalizeSheetTime(v) {
+    if (!hasVal(v)) return '';
+    const m = String(v).trim().match(/(\d{2}):(\d{2})/);
+    return m ? `${m[1]}:${m[2]}` : String(v).trim();
+  }
+
+  function normalizeFromSheets(raw) {
+    const drivers = Array.isArray(raw.Motoristas) ? raw.Motoristas.map(r => ({
+      id: asStr(r.id), nome: asStr(r.nome), cnh: asStr(r.cnh), categoria: asStr(r.categoria),
+      validadeCnh: normalizeSheetDate(r.validadeCnh), telefone: asStr(r.telefone), setor: asStr(r.setor),
+      ativo: asBool(r.ativo, true), criadoEm: asStr(r.criadoEm), atualizadoEm: asStr(r.atualizadoEm)
+    })).filter(r => r.id && r.nome) : [];
+
+    const trips = Array.isArray(raw.Saidas) ? raw.Saidas.map(r => ({
+      id: asStr(r.id), status: asStr(r.status) || 'Aberta',
+      motoristaId: asStr(r.motoristaId), motoristaNome: asStr(r.motoristaNome),
+      dataSaida: normalizeSheetDate(r.dataSaida), horaSaida: normalizeSheetTime(r.horaSaida),
+      kmInicial: asNum(r.kmInicial), origem: asStr(r.origem), destino: asStr(r.destino),
+      finalidade: asStr(r.finalidade), distanciaPrevistaKm: asNum(r.distanciaPrevistaKm),
+      observacoesSaida: asStr(r.observacoesSaida),
+      dataRetorno: normalizeSheetDate(r.dataRetorno), horaRetorno: normalizeSheetTime(r.horaRetorno),
+      kmFinal: asNum(r.kmFinal), kmPercorrido: asNum(r.kmPercorrido), kmAdicional: asNum(r.kmAdicional),
+      distanciaTotalKm: asNum(r.distanciaTotalKm), houveAlteracaoTrajeto: asBool(r.houveAlteracaoTrajeto, false),
+      pontosAdicionais: asStr(r.pontosAdicionais), distanciaRecalculadaKm: asNum(r.distanciaRecalculadaKm),
+      descricaoAlteracao: asStr(r.descricaoAlteracao), observacoesRetorno: asStr(r.observacoesRetorno),
+      criadoEm: asStr(r.criadoEm), atualizadoEm: asStr(r.atualizadoEm)
+    })).filter(r => r.id) : [];
+
+    const maintenances = Array.isArray(raw.Manutencoes) ? raw.Manutencoes.map(r => ({
+      id: asStr(r.id), tipo: asStr(r.tipo), data: normalizeSheetDate(r.data), km: asNum(r.km),
+      custo: asNum(r.custo), oficina: asStr(r.oficina), observacoes: asStr(r.observacoes),
+      criadoEm: asStr(r.criadoEm), atualizadoEm: asStr(r.atualizadoEm)
+    })).filter(r => r.id) : [];
+
+    const fines = Array.isArray(raw.Multas) ? raw.Multas.map(r => ({
+      id: asStr(r.id), data: normalizeSheetDate(r.data), hora: normalizeSheetTime(r.hora),
+      local: asStr(r.local), valor: asNum(r.valor), pontos: asNum(r.pontos),
+      descricao: asStr(r.descricao), motoristaId: asStr(r.motoristaId), motoristaNome: asStr(r.motoristaNome),
+      situacao: asStr(r.situacao) || 'Pendente', observacoes: asStr(r.observacoes),
+      criadoEm: asStr(r.criadoEm), atualizadoEm: asStr(r.atualizadoEm)
+    })).filter(r => r.id) : [];
+
+    const cfgRaw = Array.isArray(raw.Config) && raw.Config[0] ? raw.Config[0] : null;
+    const config = cfgRaw ? {
+      ...db.config,
+      sheetsUrl: db.config.sheetsUrl,
+      modo: db.config.modo,
+      baseAddress: hasVal(cfgRaw.baseAddress) ? asStr(cfgRaw.baseAddress) : db.config.baseAddress,
+      empresa: hasVal(cfgRaw.empresa) ? asStr(cfgRaw.empresa) : db.config.empresa,
+      veiculo: hasVal(cfgRaw.veiculo) ? asStr(cfgRaw.veiculo) : db.config.veiculo,
+      placa: hasVal(cfgRaw.placa) ? asStr(cfgRaw.placa) : db.config.placa,
+      kmAtual: hasVal(cfgRaw.kmAtual) ? toNumber(cfgRaw.kmAtual) : toNumber(db.config.kmAtual),
+      kmUltimaTrocaOleo: hasVal(cfgRaw.kmUltimaTrocaOleo) ? toNumber(cfgRaw.kmUltimaTrocaOleo) : toNumber(db.config.kmUltimaTrocaOleo),
+      intervaloOleoKm: hasVal(cfgRaw.intervaloOleoKm) ? toNumber(cfgRaw.intervaloOleoKm) : toNumber(db.config.intervaloOleoKm),
+      dataUltimaTrocaOleo: hasVal(cfgRaw.dataUltimaTrocaOleo) ? normalizeSheetDate(cfgRaw.dataUltimaTrocaOleo) : db.config.dataUltimaTrocaOleo,
+      intervaloOleoMeses: hasVal(cfgRaw.intervaloOleoMeses) ? toNumber(cfgRaw.intervaloOleoMeses) : toNumber(db.config.intervaloOleoMeses),
+      kmUltimaRevisao: hasVal(cfgRaw.kmUltimaRevisao) ? toNumber(cfgRaw.kmUltimaRevisao) : toNumber(db.config.kmUltimaRevisao),
+      intervaloRevisaoKm: hasVal(cfgRaw.intervaloRevisaoKm) ? toNumber(cfgRaw.intervaloRevisaoKm) : toNumber(db.config.intervaloRevisaoKm),
+      dataUltimaRevisao: hasVal(cfgRaw.dataUltimaRevisao) ? normalizeSheetDate(cfgRaw.dataUltimaRevisao) : db.config.dataUltimaRevisao,
+      intervaloRevisaoMeses: hasVal(cfgRaw.intervaloRevisaoMeses) ? toNumber(cfgRaw.intervaloRevisaoMeses) : toNumber(db.config.intervaloRevisaoMeses),
+      alertaAntecedenciaKm: hasVal(cfgRaw.alertaAntecedenciaKm) ? toNumber(cfgRaw.alertaAntecedenciaKm) : 0,
+      alertaAntecedenciaDias: hasVal(cfgRaw.alertaAntecedenciaDias) ? toNumber(cfgRaw.alertaAntecedenciaDias) : 0
+    } : db.config;
+
+    return { drivers, trips, maintenances, fines, config };
+  }
+
+  async function pullFromSheetsAndApply({ silent = false } = {}) {
+    if (!sheetsEnabled()) {
+      if (!silent) toast('Google Sheets não está configurado/ativo.', 'warn');
+      return false;
+    }
+    const raw = await pullFromSheets();
+    const normalized = normalizeFromSheets(raw);
+    const sheetHasData = normalized.drivers.length || normalized.trips.length || normalized.maintenances.length || normalized.fines.length;
+    const localHasData = db.drivers.length || db.trips.length || db.maintenances.length || db.fines.length;
+    if (!sheetHasData && localHasData) {
+      if (!silent) setSyncStatus('Planilha vazia. Use "Enviar dados locais" para publicar os dados atuais.', false);
+      return false;
+    }
+    db.drivers = normalized.drivers;
+    db.trips = normalized.trips;
+    db.maintenances = normalized.maintenances;
+    db.fines = normalized.fines;
+    db.config = { ...db.config, ...normalized.config, sheetsUrl: db.config.sheetsUrl, modo: db.config.modo };
+    saveLocal();
+    refreshAll();
+    setSyncStatus('Dados atualizados da planilha em ' + new Date().toLocaleString('pt-BR') + '.', false);
+    return true;
+  }
+
+  function setSyncStatus(msg, isError) {
+    const el = $('syncStatus');
+    if (el) { el.textContent = msg; el.style.color = isError ? '#b33a2e' : ''; }
+    const foot = $('footerSync');
+    if (foot) foot.textContent = msg;
+  }
+
+  // -------------------- Navegação --------------------
+  const pageTitles = {
+    'painel': 'Painel',
+    'nova-saida': 'Nova saída',
+    'historico': 'Histórico',
+    'motoristas': 'Motoristas',
+    'manutencao': 'Manutenção',
+    'multas': 'Multas',
+    'config': 'Configurações'
+  };
+
+  function goToPage(page) {
+    const target = pageTitles[page] ? page : 'painel';
+    $$('.page').forEach(p => p.classList.toggle('active', p.id === 'page-' + target));
+    $$('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.page === target));
+    $('pageTitle').textContent = pageTitles[target];
+    closeSidebar();
+
+    if (target === 'nova-saida') prepareNovaSaidaForm();
+    if (target === 'historico') renderHistorico();
+    if (target === 'motoristas') renderMotoristas();
+    if (target === 'manutencao') { renderManutencaoBannerOnly(); renderManutencaoTable(); }
+    if (target === 'multas') { renderMultas(); refreshMultaSugestao(); }
+    if (target === 'config') renderConfig();
+
+    const desiredHash = '#/' + target;
+    if (location.hash !== desiredHash) history.replaceState(null, '', desiredHash);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function handleHash() {
+    const hash = (location.hash || '').replace(/^#\/?/, '').toLowerCase();
+    const map = {
+      'saida': 'nova-saida',
+      'nova-saida': 'nova-saida',
+      'novasaida': 'nova-saida',
+      'fechar': 'nova-saida',
+      'fechar-saida': 'nova-saida',
+      'historico': 'historico',
+      'motoristas': 'motoristas',
+      'manutencao': 'manutencao',
+      'multas': 'multas',
+      'config': 'config',
+      'configuracoes': 'config',
+      'painel': 'painel'
+    };
+    goToPage(map[hash] || 'painel');
+  }
+
+  function openSidebar() {
+    $('sidebar').classList.add('open');
+    $('sidebarOverlay').classList.add('show');
+    $('menuToggle').setAttribute('aria-expanded', 'true');
+  }
+  function closeSidebar() {
+    $('sidebar').classList.remove('open');
+    $('sidebarOverlay').classList.remove('show');
+    $('menuToggle').setAttribute('aria-expanded', 'false');
+  }
+
+  // -------------------- Consultas / Cálculos --------------------
+  function getCurrentKm() { return toNumber(db.config.kmAtual); }
+
+  function getOpenTrips() {
+    return db.trips
+      .filter(t => t.status === 'Aberta')
+      .sort((a, b) => (parseDateTime(a.dataSaida, a.horaSaida)?.getTime() || 0) - (parseDateTime(b.dataSaida, b.horaSaida)?.getTime() || 0));
+  }
+
+  function getLatestOpenTrip() {
+    const open = getOpenTrips();
+    return open.length ? open[open.length - 1] : null;
+  }
+
+  function getTripDriverName(t) {
+    if (!t) return '—';
+    if (t.motoristaNome) return t.motoristaNome;
+    const d = db.drivers.find(x => x.id === t.motoristaId);
+    return d ? d.nome : '—';
+  }
+
+  function calcTripTotal(t) {
+    if (!hasVal(t.kmFinal)) return null;
+    const base = Math.max(0, toNumber(t.kmFinal) - toNumber(t.kmInicial));
+    return base + toNumber(t.kmAdicional);
+  }
+
+  function computeMaintenanceStatus() {
+    const cfg = db.config;
+    const kmAtual = getCurrentKm();
+    const today = todayISO();
+    const antKm = toNumber(cfg.alertaAntecedenciaKm);
+    const antDias = toNumber(cfg.alertaAntecedenciaDias);
+
+    function buildStatus({ name, lastKm, intervalKm, lastDate, intervalMonths }) {
+      const nextKm = (toNumber(lastKm) && toNumber(intervalKm)) ? toNumber(lastKm) + toNumber(intervalKm) : null;
+      const nextDate = (lastDate && toNumber(intervalMonths)) ? addMonths(lastDate, toNumber(intervalMonths)) : null;
+      let level = 'none';
+      const reason = [];
+      if (nextKm !== null || nextDate) level = 'ok';
+
+      if (nextKm !== null) {
+        const rem = nextKm - kmAtual;
+        if (rem <= 0) { level = 'due'; reason.push(`venceu por ${fmtKm(Math.abs(rem))} km`); }
+        else if (rem <= antKm) { if (level !== 'due') level = 'warn'; reason.push(`faltam ${fmtKm(rem)} km`); }
+        else reason.push(`faltam ${fmtKm(rem)} km`);
+      }
+      if (nextDate) {
+        const remDays = daysBetween(today, nextDate);
+        if (remDays !== null) {
+          if (remDays < 0) { level = 'due'; reason.push(`venceu há ${Math.abs(remDays)} dia(s)`); }
+          else if (remDays <= antDias) { if (level !== 'due') level = 'warn'; reason.push(`faltam ${remDays} dia(s)`); }
+          else reason.push(`faltam ${remDays} dia(s)`);
+        }
+      }
+      return { name, nextKm, nextDate, level, reason: reason.join(' · ') };
+    }
+
+    return {
+      oil: buildStatus({
+        name: 'Troca de óleo',
+        lastKm: cfg.kmUltimaTrocaOleo,
+        intervalKm: cfg.intervaloOleoKm,
+        lastDate: cfg.dataUltimaTrocaOleo,
+        intervalMonths: cfg.intervaloOleoMeses
+      }),
+      review: buildStatus({
+        name: 'Revisão (simples/geral)',
+        lastKm: cfg.kmUltimaRevisao,
+        intervalKm: cfg.intervaloRevisaoKm,
+        lastDate: cfg.dataUltimaRevisao,
+        intervalMonths: cfg.intervaloRevisaoMeses
+      }),
+      kmAtual
+    };
+  }
+
+  // -------------------- Renderização --------------------
+  function refreshAll() {
+    fillDriverSelects();
+    renderDashboard();
+    renderFooter();
+    if ($('page-historico').classList.contains('active')) renderHistorico();
+    if ($('page-motoristas').classList.contains('active')) renderMotoristas();
+    if ($('page-manutencao').classList.contains('active')) { renderManutencaoBannerOnly(); renderManutencaoTable(); }
+    if ($('page-multas').classList.contains('active')) { renderMultas(); refreshMultaSugestao(); }
+    if ($('page-config').classList.contains('active')) renderConfig();
+    if ($('page-nova-saida').classList.contains('active')) prepareNovaSaidaForm();
+  }
+
+  function renderFooter() {
+    $('footerVehicle').textContent = `${db.config.empresa || 'Grupo R Carvalho'} · ${db.config.veiculo || 'Classic 2015 1.0'}${db.config.placa ? ' · ' + db.config.placa : ''}`;
+  }
+
+  function oilAlertText(item) {
+    let text = 'Providencie a troca de óleo. ';
+    if (item.nextKm) text += 'KM previsto: ' + fmtKmUnit(item.nextKm) + '. ';
+    if (item.nextDate) text += 'Data prevista: ' + fmtDateBR(item.nextDate) + '. ';
+    return text + item.reason;
+  }
+
+  function renderManutencaoBannerOnly() {
+    const { oil } = computeMaintenanceStatus();
+    const banner = $('oilAlertBanner');
+    if (!banner) return;
+    banner.className = 'oil-alert-banner';
+    if (oil.level !== 'warn' && oil.level !== 'due') { banner.innerHTML = ''; return; }
+    banner.classList.add('show', 'level-' + oil.level);
+    banner.innerHTML = `
+      <div class="oil-alert-banner-icon">!</div>
+      <div>
+        <p class="oil-alert-banner-title">${oil.level === 'due' ? 'Troca de óleo vencida' : 'Troca de óleo próxima'}</p>
+        <p class="oil-alert-banner-text">${escapeHtml(oilAlertText(oil))}</p>
+      </div>
+    `;
+  }
+
+  function renderDashboard() {
+    const { oil, review, kmAtual } = computeMaintenanceStatus();
+    const openTrips = getOpenTrips();
+
+    $('statKm').textContent = kmAtual ? fmtKm(kmAtual) : '—';
+    $('sideVehicleKm').textContent = 'KM atual: ' + (kmAtual ? fmtKm(kmAtual) : '—');
+    $('statOpen').textContent = String(openTrips.length);
+
+    $('statOil').textContent = oil.nextKm ? fmtKmUnit(oil.nextKm) : (oil.nextDate ? fmtDateBR(oil.nextDate) : '—');
+    $('statOilMeta').textContent = oil.reason || 'Configure em Manutenção';
+    const oilCard = $('statOilCard');
+    oilCard.classList.remove('level-warn', 'level-due');
+    if (oil.level === 'warn' || oil.level === 'due') oilCard.classList.add('level-' + oil.level);
+    $('statOilAlert').textContent = oil.level === 'due' ? 'TROCA DE ÓLEO VENCIDA' : (oil.level === 'warn' ? 'TROCA DE ÓLEO PRÓXIMA' : '');
+
+    $('statReview').textContent = review.nextKm ? fmtKmUnit(review.nextKm) : (review.nextDate ? fmtDateBR(review.nextDate) : '—');
+    $('statReviewMeta').textContent = review.reason || 'Configure em Manutenção';
+
+    renderManutencaoBannerOnly();
+
+    const alerts = [];
+    [oil, review].forEach(item => {
+      if (item.level === 'due' || item.level === 'warn') {
+        alerts.push({
+          type: item.level === 'due' ? 'danger' : 'warn',
+          title: `${item.name} ${item.level === 'due' ? 'vencida' : 'próxima'}`,
+          text: item.name === 'Troca de óleo' ? oilAlertText(item) : item.reason
+        });
+      }
+    });
+    if (openTrips.length) {
+      const names = openTrips.map(t => escapeHtml(getTripDriverName(t))).join(', ');
+      alerts.push({
+        type: 'info',
+        title: `${openTrips.length} saída(s) em aberto`,
+        text: `Responsável atual: ${names}. Será encerrada automaticamente quando o próximo motorista registrar nova saída.`
+      });
+    }
+    const pendingFines = db.fines.filter(f => f.situacao === 'Pendente' || f.situacao === 'Em identificação').length;
+    if (pendingFines) {
+      alerts.push({ type: 'warn', title: `${pendingFines} multa(s) pendente(s)`, text: 'Vincule ao motorista responsável pela data/hora.' });
+    }
+    $('alertStack').innerHTML = alerts.map(a => `
+      <div class="alert alert-${a.type}">
+        <div class="alert-icon">!</div>
+        <div><p class="alert-title">${escapeHtml(a.title)}</p><p class="alert-text">${escapeHtml(a.text)}</p></div>
+      </div>
+    `).join('');
+
+    $('openTripsTable').innerHTML = openTrips.length
+      ? openTrips.map(t => `
+          <tr>
+            <td class="td-nowrap">${fmtDateTimeBR(t.dataSaida, t.horaSaida)}</td>
+            <td>${escapeHtml(getTripDriverName(t))}</td>
+            <td>${escapeHtml(t.destino || '—')}</td>
+            <td class="td-nowrap">${fmtKmUnit(t.kmInicial)}</td>
+            <td><button class="btn btn-ghost btn-xs" data-goto="nova-saida">Encerrar na saída</button></td>
+          </tr>
+        `).join('')
+      : '<tr><td colspan="5" class="empty-row">Nenhuma saída em aberto.</td></tr>';
+
+    $('maintenancePreview').innerHTML = [oil, review].map(item => `
+      <div class="maint-item">
+        <div>
+          <p class="maint-name">${escapeHtml(item.name)}</p>
+          <p class="maint-detail">
+            ${item.nextKm ? 'Próx. KM: <strong>' + fmtKmUnit(item.nextKm) + '</strong>' : 'Próx. KM: —'}
+            ${item.nextDate ? ' · Próx. data: <strong>' + fmtDateBR(item.nextDate) + '</strong>' : ''}
+            ${item.reason ? '<br><span class="td-muted">' + escapeHtml(item.reason) + '</span>' : ''}
+          </p>
+        </div>
+        <div><span class="badge ${item.level === 'due' ? 'badge-danger' : item.level === 'warn' ? 'badge-warn' : item.level === 'ok' ? 'badge-closed' : 'badge-neutral'}">${item.level === 'due' ? 'Vencida' : item.level === 'warn' ? 'Próxima' : item.level === 'ok' ? 'Em dia' : 'Não configurada'}</span></div>
+      </div>
+    `).join('');
+
+    const recent = [...db.trips].sort((a, b) => (parseDateTime(b.dataSaida, b.horaSaida)?.getTime() || 0) - (parseDateTime(a.dataSaida, a.horaSaida)?.getTime() || 0)).slice(0, 8);
+    $('recentTripsTable').innerHTML = recent.length
+      ? recent.map(t => {
+        const total = calcTripTotal(t);
+        return `
+            <tr>
+              <td class="td-nowrap">${fmtDateTimeBR(t.dataSaida, t.horaSaida)}</td>
+              <td>${escapeHtml(getTripDriverName(t))}</td>
+              <td>${escapeHtml(t.destino || '—')}</td>
+              <td class="td-nowrap">${fmtKmUnit(t.kmInicial)}</td>
+              <td class="td-nowrap">${total !== null ? fmtKmUnit(total) : '—'}</td>
+              <td><span class="badge ${t.status === 'Aberta' ? 'badge-open' : 'badge-closed'}">${escapeHtml(t.status)}</span></td>
+            </tr>
+          `;
+      }).join('')
+      : '<tr><td colspan="6" class="empty-row">Nenhum registro ainda.</td></tr>';
+  }
+
+  // -------------------- Fluxo Unificado: Nova Saída --------------------
+  function prepareNovaSaidaForm() {
+    const kmAtual = getCurrentKm();
+    const prev = getLatestOpenTrip();
+
+    $('saidaKmInicial').value = kmAtual;
+    if (!$('saidaKmAtualNovo').value) $('saidaKmAtualNovo').value = kmAtual || '';
+    if (!$('saidaData').value) $('saidaData').value = todayISO();
+    $('saidaHora').value = sanitizeTimeHM($('saidaHora').value || nowTimeHM());
+    if (!$('saidaOrigem').value && db.config.baseAddress) $('saidaOrigem').value = db.config.baseAddress;
+
+    $('saidaContextoAnterior').innerHTML = prev
+      ? `<div class="trip-summary-grid">
+          <div><span class="summary-label">Saída anterior aberta</span><span class="summary-value">${escapeHtml(getTripDriverName(prev))}</span></div>
+          <div><span class="summary-label">Início</span><span class="summary-value">${fmtDateTimeBR(prev.dataSaida, prev.horaSaida)}</span></div>
+          <div><span class="summary-label">Destino</span><span class="summary-value">${escapeHtml(prev.destino || '—')}</span></div>
+          <div><span class="summary-label">KM inicial</span><span class="summary-value">${fmtKmUnit(prev.kmInicial)}</span></div>
+        </div>`
+      : '<p class="muted">Nenhuma saída em aberto no momento. O KM informado iniciará a nova saída.</p>';
+  }
+
+  async function onSubmitNovaSaida(e) {
+    e.preventDefault();
+    const motoristaNome = $('saidaMotorista').value.trim();
+    const destino = $('saidaDestino').value.trim();
+    const kmAnterior = getCurrentKm();
+    const kmNovoRaw = $('saidaKmAtualNovo').value;
+    const kmNovo = toNumber(kmNovoRaw);
+
+    if (!motoristaNome) return toast('Informe o nome do motorista.', 'warn');
+    if (!destino) return toast('Informe o destino.', 'warn');
+    if (kmNovoRaw === '' || kmNovo < kmAnterior) {
+      return toast(`O novo KM deve ser maior ou igual a ${fmtKmUnit(kmAnterior)}.`, 'error');
+    }
+
+    const dataSaida = $('saidaData').value || todayISO();
+    const horaSaida = sanitizeTimeHM($('saidaHora').value);
+    const origem = $('saidaOrigem').value.trim();
+    const finalidade = $('saidaFinalidade').value;
+    const distanciaPrevistaKm = toNumber($('saidaDistancia').value);
+    const observacoesSaida = $('saidaObs').value.trim();
+    const nowIso = new Date().toISOString();
+
+    const driverMatch = db.drivers.find(d => normalizeStr(d.nome) === normalizeStr(motoristaNome));
+    const prevOpen = getLatestOpenTrip();
+
+    let closedTrip = null;
+    if (prevOpen) {
+      const kmIniAnt = toNumber(prevOpen.kmInicial);
+      const kmPercorrido = Math.max(0, kmNovo - kmIniAnt);
+      closedTrip = {
+        ...prevOpen,
+        status: 'Fechada',
+        dataRetorno: dataSaida,
+        horaRetorno: horaSaida,
+        kmFinal: kmNovo,
+        kmPercorrido,
+        distanciaTotalKm: kmPercorrido + toNumber(prevOpen.kmAdicional),
+        atualizadoEm: nowIso
+      };
+    }
+
+    const newTrip = {
+      id: uid('trip'),
+      status: 'Aberta',
+      motoristaId: driverMatch ? driverMatch.id : '',
+      motoristaNome,
+      dataSaida,
+      horaSaida,
+      kmInicial: kmNovo,
+      origem,
+      destino,
+      finalidade,
+      distanciaPrevistaKm,
+      observacoesSaida,
+      dataRetorno: '',
+      horaRetorno: '',
+      kmFinal: '',
+      kmPercorrido: '',
+      kmAdicional: 0,
+      distanciaTotalKm: '',
+      houveAlteracaoTrajeto: false,
+      pontosAdicionais: '',
+      distanciaRecalculadaKm: '',
+      descricaoAlteracao: '',
+      observacoesRetorno: '',
+      criadoEm: nowIso,
+      atualizadoEm: nowIso
+    };
+
+    setAndPersist((state) => {
+      if (closedTrip) {
+        const idx = state.trips.findIndex(t => t.id === closedTrip.id);
+        if (idx >= 0) state.trips[idx] = closedTrip;
+      }
+      state.trips.push(newTrip);
+      state.config.kmAtual = kmNovo;
+    });
+
+    if (sheetsEnabled()) {
+      try {
+        if (closedTrip) await syncToSheets('update', 'Saidas', closedTrip);
+        await syncToSheets('append', 'Saidas', newTrip);
+        await syncToSheets('upsertConfig', 'Config', { ...db.config, atualizadoEm: nowIso });
+        setSyncStatus('Sincronizado com Google Sheets em ' + new Date().toLocaleTimeString('pt-BR'), false);
+        toast('Saída registrada e sincronizada com o Google Sheets!', 'success');
+      } catch (err) {
+        setSyncStatus('Falha ao sincronizar: ' + err.message, true);
+        toast('Salvo localmente; falha ao sincronizar com o Sheets.', 'warn');
+      }
+    } else {
+      toast(closedTrip ? `Saída anterior encerrada em ${fmtKmUnit(kmNovo)} e nova saída iniciada.` : 'Nova saída registrada.', 'success');
+    }
+
+    $('formNovaSaida').reset();
+    prepareNovaSaidaForm();
+  }
+
+  // -------------------- Histórico / CSV --------------------
+  function renderHistorico() {
+    const mot = $('filtroMotorista').value;
+    const status = $('filtroStatus').value;
+    const de = $('filtroDe').value;
+    const ate = $('filtroAte').value;
+    const busca = normalizeStr($('filtroBusca').value);
+
+    const rows = [...db.trips]
+      .filter(t => {
+        if (mot && getTripDriverName(t) !== mot) return false;
+        if (status && t.status !== status) return false;
+        if (de && (t.dataSaida || '') < de) return false;
+        if (ate && (t.dataSaida || '') > ate) return false;
+        if (busca) {
+          const hay = normalizeStr([getTripDriverName(t), t.destino, t.origem, t.finalidade, t.observacoesSaida, t.observacoesRetorno].join(' '));
+          if (!hay.includes(busca)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => (parseDateTime(b.dataSaida, b.horaSaida)?.getTime() || 0) - (parseDateTime(a.dataSaida, a.horaSaida)?.getTime() || 0));
+
+    $('historicoTable').innerHTML = rows.length
+      ? rows.map(t => {
+        const total = calcTripTotal(t);
+        return `
+            <tr>
+              <td class="td-nowrap">${fmtDateTimeBR(t.dataSaida, t.horaSaida)}</td>
+              <td class="td-nowrap">${t.dataRetorno ? fmtDateTimeBR(t.dataRetorno, t.horaRetorno) : '—'}</td>
+              <td>${escapeHtml(getTripDriverName(t))}</td>
+              <td><div>${escapeHtml(t.destino || '—')}</div><div class="td-muted" style="font-size:12px;">${escapeHtml(t.finalidade || '')}</div></td>
+              <td class="td-nowrap">${fmtKmUnit(t.kmInicial)}</td>
+              <td class="td-nowrap">${hasVal(t.kmFinal) ? fmtKmUnit(t.kmFinal) : '—'}</td>
+              <td class="td-nowrap">${total !== null ? fmtKmUnit(total) : '—'}</td>
+              <td><span class="badge ${t.status === 'Aberta' ? 'badge-open' : 'badge-closed'}">${escapeHtml(t.status)}</span></td>
+              <td><button class="btn btn-icon" data-del-trip="${escapeHtml(t.id)}">Excluir</button></td>
+            </tr>
+          `;
+      }).join('')
+      : '<tr><td colspan="9" class="empty-row">Nenhum registro encontrado.</td></tr>';
+  }
+
+  function exportCsv() {
+    const headers = ['id', 'status', 'motoristaNome', 'dataSaida', 'horaSaida', 'kmInicial', 'origem', 'destino', 'finalidade', 'dataRetorno', 'horaRetorno', 'kmFinal', 'distanciaTotalKm'];
+    const lines = [headers.join(';')];
+    db.trips.forEach(t => {
+      lines.push(headers.map(h => `"${String(t[h] ?? '').replace(/"/g, '""')}"`).join(';'));
+    });
+    const blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `historico-veiculo-${todayISO()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  // -------------------- Motoristas --------------------
+  function renderMotoristas() {
+    const tbody = $('motoristasTable');
+    if (!db.drivers.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="empty-row">Nenhum motorista cadastrado.</td></tr>';
+      return;
+    }
+    const sorted = [...db.drivers].sort((a, b) => String(a.nome || '').localeCompare(String(b.nome || ''), 'pt-BR'));
+    tbody.innerHTML = sorted.map(d => `
+      <tr>
+        <td><div style="font-weight:700;">${escapeHtml(d.nome)}</div><div class="td-muted" style="font-size:12px;">${escapeHtml(d.telefone || '')}</div></td>
+        <td>${escapeHtml(d.cnh || '—')}${d.categoria ? ' <span class="td-muted">(' + escapeHtml(d.categoria) + ')</span>' : ''}</td>
+        <td>${escapeHtml(d.setor || '—')}</td>
+        <td>${d.ativo === false ? '<span class="badge badge-neutral">Inativo</span>' : '<span class="badge badge-closed">Ativo</span>'}</td>
+        <td class="td-nowrap">
+          <button class="btn btn-icon" data-edit-driver="${escapeHtml(d.id)}">Editar</button>
+          <button class="btn btn-icon" data-del-driver="${escapeHtml(d.id)}">Excluir</button>
+        </td>
+      </tr>
+    `).join('');
+  }
+
+  function fillDriverSelects() {
+    const activeNames = [...new Set(
+      db.drivers.filter(d => d.ativo !== false).map(d => String(d.nome || '').trim()).filter(Boolean)
+    )].sort((a, b) => a.localeCompare(b, 'pt-BR'));
+
+    if ($('listaMotoristas')) {
+      $('listaMotoristas').innerHTML = activeNames.map(n => `<option value="${escapeHtml(n)}"></option>`).join('');
+    }
+
+    const filterNames = [...new Set([
+      ...db.drivers.map(d => String(d.nome || '').trim()),
+      ...db.trips.map(t => String(t.motoristaNome || '').trim()),
+      ...db.fines.map(f => String(f.motoristaNome || '').trim())
+    ].filter(Boolean))].sort((a, b) => a.localeCompare(b, 'pt-BR'));
+
+    if ($('filtroMotorista')) {
+      const prev = $('filtroMotorista').value;
+      $('filtroMotorista').innerHTML = '<option value="">Todos</option>' + filterNames.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('');
+      $('filtroMotorista').value = prev;
+    }
+  }
+
+  // -------------------- Manutenção --------------------
+  function renderManutencaoTable() {
+    const rows = [...db.maintenances].sort((a, b) => (b.data || '').localeCompare(a.data || ''));
+    $('manutencaoTable').innerHTML = rows.length
+      ? rows.map(m => `
+          <tr>
+            <td class="td-nowrap">${fmtDateBR(m.data)}</td>
+            <td>${escapeHtml(m.tipo)}</td>
+            <td class="td-nowrap">${fmtKmUnit(m.km)}</td>
+            <td class="td-nowrap">${fmtMoney(m.custo)}</td>
+            <td>${escapeHtml(m.oficina || '—')}</td>
+            <td>${escapeHtml(m.observacoes || '—')}</td>
+            <td><button class="btn btn-icon" data-del-maint="${escapeHtml(m.id)}">Excluir</button></td>
+          </tr>
+        `).join('')
+      : '<tr><td colspan="7" class="empty-row">Nenhuma manutenção registrada.</td></tr>';
+  }
+
+  // -------------------- Multas --------------------
+  function refreshMultaSugestao() {
+    const box = $('multaSugestao');
+    if (!box) return;
+    const data = $('multaData').value;
+    const hora = $('multaHora').value || '12:00';
+    const target = parseDateTime(data, hora);
+    if (!target) {
+      box.className = 'suggestion-box';
+      box.textContent = 'Informe data e hora para buscar o motorista do período.';
+      return;
+    }
+    const match = db.trips.find(t => {
+      const start = parseDateTime(t.dataSaida, t.horaSaida);
+      const end = t.dataRetorno ? parseDateTime(t.dataRetorno, t.horaRetorno) : new Date();
+      return start && end && target.getTime() >= start.getTime() && target.getTime() <= end.getTime();
+    });
+    if (match) {
+      box.className = 'suggestion-box found';
+      box.innerHTML = `Sugestão: <strong>${escapeHtml(getTripDriverName(match))}</strong> (${fmtDateTimeBR(match.dataSaida, match.horaSaida)}). <div class="suggestion-action"><button type="button" class="link-btn" id="btnAplicarSugestaoMulta">Usar este motorista</button></div>`;
+      $('btnAplicarSugestaoMulta').onclick = () => { $('multaMotorista').value = getTripDriverName(match); };
+    } else {
+      box.className = 'suggestion-box';
+      box.textContent = 'Nenhuma viagem encontrada para essa data/hora.';
+    }
+  }
+
+  function renderMultas() {
+    const rows = [...db.fines].sort((a, b) => (b.data || '').localeCompare(a.data || ''));
+    $('multasTable').innerHTML = rows.length
+      ? rows.map(f => `
+          <tr>
+            <td class="td-nowrap">${fmtDateTimeBR(f.data, f.hora)}</td>
+            <td>${escapeHtml(f.descricao || f.local || '—')}</td>
+            <td>${escapeHtml(f.motoristaNome || '—')}</td>
+            <td class="td-nowrap">${fmtMoney(f.valor)}</td>
+            <td><span class="badge badge-warn">${escapeHtml(f.situacao || 'Pendente')}</span></td>
+            <td><button class="btn btn-icon" data-del-fine="${escapeHtml(f.id)}">Excluir</button></td>
+          </tr>
+        `).join('')
+      : '<tr><td colspan="6" class="empty-row">Nenhuma multa registrada.</td></tr>';
+  }
+
+  // -------------------- Configurações / QR / Backup --------------------
+  function renderConfig() {
+    const cfg = db.config;
+    $('cfgEmpresa').value = cfg.empresa || '';
+    $('cfgVeiculo').value = cfg.veiculo || '';
+    $('cfgPlaca').value = cfg.placa || '';
+    $('cfgModo').value = cfg.modo || 'auto';
+    $('cfgBaseAddress').value = cfg.baseAddress || '';
+    $('cfgSheetsUrl').value = cfg.sheetsUrl || '';
+
+    $('cfgKmAtual').value = cfg.kmAtual || 0;
+    $('cfgKmUltimaTrocaOleo').value = cfg.kmUltimaTrocaOleo || 0;
+    $('cfgIntervaloOleoKm').value = cfg.intervaloOleoKm || 10000;
+    $('cfgDataUltimaTrocaOleo').value = cfg.dataUltimaTrocaOleo || '';
+    $('cfgIntervaloOleoMeses').value = cfg.intervaloOleoMeses || 6;
+    $('cfgKmUltimaRevisao').value = cfg.kmUltimaRevisao || 0;
+    $('cfgIntervaloRevisaoKm').value = cfg.intervaloRevisaoKm || 10000;
+    $('cfgDataUltimaRevisao').value = cfg.dataUltimaRevisao || '';
+    $('cfgIntervaloRevisaoMeses').value = cfg.intervaloRevisaoMeses || 12;
+    $('cfgAlertaAntecedenciaKm').value = cfg.alertaAntecedenciaKm || 0;
+    $('cfgAlertaAntecedenciaDias').value = cfg.alertaAntecedenciaDias || 0;
+
+    const url = location.href.split('#')[0] + '#/nova-saida';
+    $('qrUrlInput').value = url;
+    $('qrImage').src = 'https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=' + encodeURIComponent(url);
+  }
+
+  // -------------------- Distância (OSRM / Nominatim) --------------------
+  async function geocode(q) {
+    const res = await fetchWithTimeout(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`);
+    const data = await res.json();
+    if (!Array.isArray(data) || !data.length) throw new Error('Endereço não encontrado: ' + q);
+    return { lat: data[0].lat, lon: data[0].lon };
+  }
+
+  async function calcularDistancia() {
+    const origem = ($('saidaOrigem').value || db.config.baseAddress || '').trim();
+    const destino = $('saidaDestino').value.trim();
+    if (!origem || !destino) return toast('Informe origem e destino para calcular.', 'warn');
+    try {
+      $('distanciaHint').textContent = 'Calculando rota...';
+      const [a, b] = await Promise.all([geocode(origem), geocode(destino)]);
+      const res = await fetchWithTimeout(`https://router.project-osrm.org/route/v1/driving/${a.lon},${a.lat};${b.lon},${b.lat}?overview=false`);
+      const data = await res.json();
+      const meters = data?.routes?.[0]?.distance;
+      if (!meters) throw new Error('Rota indisponível.');
+      const km = Number((meters / 1000).toFixed(1));
+      $('saidaDistancia').value = km;
+      $('distanciaHint').textContent = `Distância estimada: ${fmtKmUnit(km)}.`;
+    } catch (err) {
+      $('distanciaHint').textContent = 'Não foi possível calcular automaticamente.';
+      toast(err.message, 'warn');
+    }
+  }
+
+  // -------------------- Eventos --------------------
+  function bindEvents() {
+    $('nav').addEventListener('click', (e) => {
+      const btn = e.target.closest('.nav-item');
+      if (btn) goToPage(btn.dataset.page);
+    });
+    document.addEventListener('click', (e) => {
+      const goto = e.target.closest('[data-goto]');
+      if (goto) goToPage(goto.dataset.goto);
+    });
+
+    $('menuToggle').addEventListener('click', () => {
+      $('sidebar').classList.contains('open') ? closeSidebar() : openSidebar();
+    });
+    $('sidebarOverlay').addEventListener('click', closeSidebar);
+    $('quickExitBtn').addEventListener('click', () => goToPage('nova-saida'));
+    $('btnAgoraSaida').addEventListener('click', () => { $('saidaHora').value = nowTimeHM(); });
+    $('btnCalcularDistancia').addEventListener('click', calcularDistancia);
+    $('btnLimparSaida').addEventListener('click', () => { $('formNovaSaida').reset(); prepareNovaSaidaForm(); });
+    $('formNovaSaida').addEventListener('submit', onSubmitNovaSaida);
+
+    ['filtroMotorista', 'filtroStatus', 'filtroDe', 'filtroAte', 'filtroBusca'].forEach(id => {
+      $(id).addEventListener('input', renderHistorico);
+      $(id).addEventListener('change', renderHistorico);
+    });
+    $('btnExportCsv').addEventListener('click', exportCsv);
+
+    $('formMotorista').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const nome = $('motoristaNome').value.trim();
+      if (!nome) return toast('Informe o nome do motorista.', 'warn');
+      const nowIso = new Date().toISOString();
+      const id = $('motoristaId').value || uid('drv');
+      const existing = db.drivers.find(d => d.id === id);
+      const record = {
+        id,
+        nome,
+        cnh: $('motoristaCnh').value.trim(),
+        categoria: $('motoristaCategoria').value.trim(),
+        validadeCnh: $('motoristaValidade').value,
+        telefone: $('motoristaTelefone').value.trim(),
+        setor: $('motoristaSetor').value.trim(),
+        ativo: $('motoristaAtivo').value === 'true',
+        criadoEm: existing?.criadoEm || nowIso,
+        atualizadoEm: nowIso
+      };
+      setAndPersist((state) => {
+        const idx = state.drivers.findIndex(d => d.id === id);
+        if (idx >= 0) state.drivers[idx] = record; else state.drivers.push(record);
+      });
+      if (sheetsEnabled()) {
+        try { await syncToSheets(existing ? 'update' : 'append', 'Motoristas', record); } catch { }
+      }
+      $('formMotorista').reset();
+      $('motoristaId').value = '';
+      toast('Motorista salvo.', 'success');
+    });
+    $('btnLimparMotorista').addEventListener('click', () => { $('formMotorista').reset(); $('motoristaId').value = ''; });
+
+    $('motoristasTable').addEventListener('click', async (e) => {
+      const editId = e.target.dataset.editDriver;
+      const delId = e.target.dataset.delDriver;
+      if (editId) {
+        const d = db.drivers.find(x => x.id === editId);
+        if (!d) return;
+        $('motoristaId').value = d.id;
+        $('motoristaNome').value = d.nome;
+        $('motoristaCnh').value = d.cnh || '';
+        $('motoristaCategoria').value = d.categoria || '';
+        $('motoristaValidade').value = d.validadeCnh || '';
+        $('motoristaTelefone').value = d.telefone || '';
+        $('motoristaSetor').value = d.setor || '';
+        $('motoristaAtivo').value = String(d.ativo !== false);
+      }
+      if (delId && confirmAction('Excluir este motorista?')) {
+        setAndPersist((state) => { state.drivers = state.drivers.filter(x => x.id !== delId); });
+        if (sheetsEnabled()) { try { await syncDeleteToSheets('Motoristas', delId); } catch { } }
+        toast('Motorista excluído.', 'info');
+      }
+    });
+
+    $('historicoTable').addEventListener('click', async (e) => {
+      const delId = e.target.dataset.delTrip;
+      if (delId && confirmAction('Excluir este registro do histórico?')) {
+        setAndPersist((state) => { state.trips = state.trips.filter(x => x.id !== delId); });
+        if (sheetsEnabled()) { try { await syncDeleteToSheets('Saidas', delId); } catch { } }
+        toast('Registro excluído.', 'info');
+      }
+    });
+
+    $('formConfigManutencao').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const nowIso = new Date().toISOString();
+      setAndPersist((state) => {
+        state.config = {
+          ...state.config,
+          kmAtual: toNumber($('cfgKmAtual').value),
+          kmUltimaTrocaOleo: toNumber($('cfgKmUltimaTrocaOleo').value),
+          intervaloOleoKm: toNumber($('cfgIntervaloOleoKm').value),
+          dataUltimaTrocaOleo: $('cfgDataUltimaTrocaOleo').value,
+          intervaloOleoMeses: toNumber($('cfgIntervaloOleoMeses').value),
+          kmUltimaRevisao: toNumber($('cfgKmUltimaRevisao').value),
+          intervaloRevisaoKm: toNumber($('cfgIntervaloRevisaoKm').value),
+          dataUltimaRevisao: $('cfgDataUltimaRevisao').value,
+          intervaloRevisaoMeses: toNumber($('cfgIntervaloRevisaoMeses').value),
+          alertaAntecedenciaKm: toNumber($('cfgAlertaAntecedenciaKm').value),
+          alertaAntecedenciaDias: toNumber($('cfgAlertaAntecedenciaDias').value),
+          atualizadoEm: nowIso
+        };
+      });
+      if (sheetsEnabled()) { try { await syncToSheets('upsertConfig', 'Config', db.config); } catch { } }
+      toast('Alertas de manutenção salvos.', 'success');
+    });
+
+    $('formManutencao').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const tipo = $('manutencaoTipo').value;
+      const data = $('manutencaoData').value || todayISO();
+      const km = toNumber($('manutencaoKm').value);
+      const nowIso = new Date().toISOString();
+      const record = {
+        id: uid('mnt'),
+        tipo,
+        data,
+        km,
+        custo: toNumber($('manutencaoCusto').value),
+        oficina: $('manutencaoOficina').value.trim(),
+        observacoes: $('manutencaoObs').value.trim(),
+        criadoEm: nowIso,
+        atualizadoEm: nowIso
+      };
+      setAndPersist((state) => {
+        state.maintenances.push(record);
+        if (tipo === 'Troca de óleo') {
+          state.config.kmUltimaTrocaOleo = km;
+          state.config.dataUltimaTrocaOleo = data;
+        }
+        if (tipo === 'Revisão simples' || tipo === 'Revisão geral') {
+          state.config.kmUltimaRevisao = km;
+          state.config.dataUltimaRevisao = data;
+        }
+      });
+      if (sheetsEnabled()) {
+        try {
+          await syncToSheets('append', 'Manutencoes', record);
+          await syncToSheets('upsertConfig', 'Config', db.config);
+        } catch { }
+      }
+      $('formManutencao').reset();
+      toast('Manutenção registrada.', 'success');
+    });
+
+    $('manutencaoTable').addEventListener('click', async (e) => {
+      const delId = e.target.dataset.delMaint;
+      if (delId && confirmAction('Excluir esta manutenção?')) {
+        setAndPersist((state) => { state.maintenances = state.maintenances.filter(x => x.id !== delId); });
+        if (sheetsEnabled()) { try { await syncDeleteToSheets('Manutencoes', delId); } catch { } }
+      }
+    });
+
+    ['multaData', 'multaHora'].forEach(id => $(id).addEventListener('change', refreshMultaSugestao));
+    $('formMulta').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const nowIso = new Date().toISOString();
+      const record = {
+        id: $('multaId').value || uid('fine'),
+        data: $('multaData').value || todayISO(),
+        hora: $('multaHora').value || '',
+        local: $('multaLocal').value.trim(),
+        valor: toNumber($('multaValor').value),
+        pontos: toNumber($('multaPontos').value),
+        descricao: $('multaDescricao').value.trim(),
+        motoristaId: '',
+        motoristaNome: $('multaMotorista').value.trim(),
+        situacao: $('multaSituacao').value,
+        observacoes: $('multaObs').value.trim(),
+        criadoEm: nowIso,
+        atualizadoEm: nowIso
+      };
+      setAndPersist((state) => {
+        const idx = state.fines.findIndex(f => f.id === record.id);
+        if (idx >= 0) state.fines[idx] = record; else state.fines.push(record);
+      });
+      if (sheetsEnabled()) { try { await syncToSheets('append', 'Multas', record); } catch { } }
+      $('formMulta').reset();
+      $('multaId').value = '';
+      toast('Multa salva.', 'success');
+    });
+
+    $('multasTable').addEventListener('click', async (e) => {
+      const delId = e.target.dataset.delFine;
+      if (delId && confirmAction('Excluir esta multa?')) {
+        setAndPersist((state) => { state.fines = state.fines.filter(x => x.id !== delId); });
+        if (sheetsEnabled()) { try { await syncDeleteToSheets('Multas', delId); } catch { } }
+      }
+    });
+
+    $('formConfig').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const nowIso = new Date().toISOString();
+      setAndPersist((state) => {
+        state.config = {
+          ...state.config,
+          empresa: $('cfgEmpresa').value.trim(),
+          veiculo: $('cfgVeiculo').value.trim(),
+          placa: $('cfgPlaca').value.trim(),
+          modo: $('cfgModo').value,
+          baseAddress: $('cfgBaseAddress').value.trim(),
+          sheetsUrl: $('cfgSheetsUrl').value.trim(),
+          atualizadoEm: nowIso
+        };
+      });
+      if (sheetsEnabled()) { try { await syncToSheets('upsertConfig', 'Config', db.config); } catch { } }
+      toast('Configurações salvas.', 'success');
+    });
+
+    $('btnTestSheets').addEventListener('click', async () => {
+      try {
+        const res = await sheetsPing();
+        setSyncStatus(res.message || 'Conectado!', false);
+        toast('Conexão OK com o Google Sheets.', 'success');
+      } catch (err) {
+        setSyncStatus(err.message, true);
+        toast(err.message, 'error');
+      }
+    });
+    $('btnPullSheets').addEventListener('click', async () => {
+      try { await pullFromSheetsAndApply(); toast('Dados baixados da planilha.', 'success'); }
+      catch (err) { setSyncStatus(err.message, true); toast(err.message, 'error'); }
+    });
+    $('btnPushSheets').addEventListener('click', async () => {
+      try { await pushAllToSheets(); setSyncStatus('Dados locais enviados em ' + new Date().toLocaleTimeString('pt-BR'), false); toast('Dados enviados para a planilha.', 'success'); }
+      catch (err) { setSyncStatus(err.message, true); toast(err.message, 'error'); }
+    });
+
+    $('btnCopyQr').addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText($('qrUrlInput').value); toast('Link copiado.', 'success'); }
+      catch { toast('Copie manualmente o link.', 'info'); }
+    });
+
+    $('btnExportJson').addEventListener('click', () => {
+      const blob = new Blob([JSON.stringify(db, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `backup-veiculo-${todayISO()}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    $('importJsonInput').addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const parsed = JSON.parse(await file.text());
+        db = {
+          drivers: Array.isArray(parsed.drivers) ? parsed.drivers : [],
+          trips: Array.isArray(parsed.trips) ? parsed.trips : [],
+          maintenances: Array.isArray(parsed.maintenances) ? parsed.maintenances : [],
+          fines: Array.isArray(parsed.fines) ? parsed.fines : [],
+          config: { ...defaultConfig, ...(parsed.config || {}) }
+        };
+        saveLocal();
+        refreshAll();
+        toast('Backup importado.', 'success');
+      } catch {
+        toast('Arquivo JSON inválido.', 'error');
+      }
+      e.target.value = '';
+    });
+
+    $('btnResetLocal').addEventListener('click', () => {
+      if (!confirmAction('Apagar todos os dados locais deste navegador?')) return;
+      localStorage.removeItem(STORAGE_KEY);
+      db = defaultData();
+      refreshAll();
+      toast('Dados locais apagados.', 'info');
+    });
+
+    window.addEventListener('hashchange', handleHash);
+  }
+
+  // -------------------- Inicialização --------------------
+  function startClock() {
+    const tick = () => {
+      const d = new Date();
+      $('liveClock').textContent = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    };
+    tick();
+    setInterval(tick, 15000);
+  }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    bindEvents();
+    startClock();
+    refreshAll();
+    handleHash();
+    if (sheetsEnabled()) {
+      pullFromSheetsAndApply({ silent: true }).catch(() => { });
+    }
+  });
+})();

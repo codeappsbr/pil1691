@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Controle de Veículo - Grupo R Carvalho",
+  "version": "1.0.0",
+  "description": "Sistema de controle de saídas, motoristas, manutenção e multas do veículo corporativo, sincronizado com Google Sheets.",
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "action": {
+    "default_popup": "index.html",
+    "default_title": "Controle de Veículo"
+  },
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://script.google.com/*",
+    "https://nominatim.openstreetmap.org/*",
+    "https://router.project-osrm.org/*",
+    "https://api.qrserver.com/*"
+  ]
+}
