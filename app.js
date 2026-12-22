@@ -963,7 +963,7 @@
     $('cfgAlertaAntecedenciaKm').value = cfg.alertaAntecedenciaKm || 0;
     $('cfgAlertaAntecedenciaDias').value = cfg.alertaAntecedenciaDias || 0;
 
-    const url = location.href.split('#')[0];
+    const url = location.href.split('#')[0] + '#/nova-saida';
     $('qrUrlInput').value = url;
     $('qrImage').src = 'https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=' + encodeURIComponent(url);
   }
