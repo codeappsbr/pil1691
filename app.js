@@ -1,22 +1,43 @@
 /**
  * Controle de Veículo - Grupo R Carvalho
  * Classic 2015 1.0
- * Fluxo unificado: registrar nova saída encerra automaticamente a saída anterior
- * (se houver) no histórico/Google Sheets usando o novo KM do painel.
+ * Armazena dados no localStorage e sincroniza com Google Sheets via Apps Script.
  */
 
 (() => {
   'use strict';
 
+  // -------------------- Constantes / Estado --------------------
   const STORAGE_KEY = 'grc_controle_veiculo_v1';
+  const PENDING_PUSH_KEY = 'grc_pending_push_v1';
   const SHEETS_TIMEOUT_MS = 15000;
+  const AUTO_SYNC_MS = 10000;
+
+  let syncInFlight = false;
+  let pendingPush = false;
+  try {
+    pendingPush = localStorage.getItem(PENDING_PUSH_KEY) === '1';
+  } catch {
+    pendingPush = false;
+  }
+
+  function setPendingPush(v) {
+    pendingPush = !!v;
+    try {
+      localStorage.setItem(PENDING_PUSH_KEY, pendingPush ? '1' : '0');
+    } catch {
+      // ignora erro de armazenamento
+    }
+  }
+
+  const DEFAULT_SHEETS_URL = 'https://script.google.com/macros/s/AKfycby1habH_Jb9iVbvu6MEoUkj8qmq1lUgbVoKSaPk_r14tvPCMGpynTAGprz63-Nb_4RZiQ/exec';
 
   const defaultConfig = {
-    sheetsUrl: 'https://script.google.com/macros/s/AKfycbxuevJD-JO-XWegvPUrVL4JO5YQ6U0r6NcifKLiKVej2YW1NeNSh55yLDMiKJ872tpCXQ/exec',
-    baseAddress: '',
+    sheetsUrl: DEFAULT_SHEETS_URL,
+    baseAddress: 'Av. Dep. Paulo Ferraz, 4888 - Livramento, Teresina - PI, 64045-680',
     empresa: 'Grupo R Carvalho',
     veiculo: 'Classic 2015 1.0',
-    placa: '',
+    placa: 'PIL 1691',
     modo: 'auto', // auto | local | sheets
     kmAtual: 0,
     kmUltimaTrocaOleo: 0,
@@ -45,6 +66,15 @@
   const $ = (id) => document.getElementById(id);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
+  function hasVal(v) {
+    return v !== '' && v !== null && v !== undefined;
+  }
+
+  function setValueSafe(id, value) {
+    const el = $(id);
+    if (el) el.value = value;
+  }
+
   function uid(prefix = 'id') {
     return prefix + '_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
   }
@@ -68,9 +98,18 @@
   function toNumber(v) {
     if (v === null || v === undefined || v === '') return 0;
     const raw = String(v).trim().replace(/\s+/g, '');
-    const normalized = /^\d{1,3}(\.\d{3})+$/.test(raw) ? raw.replace(/\./g, '') : raw.replace(',', '.');
+    const normalized = /^\d{1,3}(\.\d{3})+$/.test(raw)
+      ? raw.replace(/\./g, '')
+      : raw.replace(',', '.');
     const n = Number(normalized);
     return Number.isFinite(n) ? n : 0;
+  }
+
+  function parseKmValue(raw) {
+    const str = String(raw ?? '').trim();
+    if (!str) return null;
+    const n = toNumber(str);
+    return Number.isFinite(n) && n >= 0 ? n : null;
   }
 
   function fmtKm(v) {
@@ -88,7 +127,8 @@
   function fmtDateBR(iso) {
     if (!iso) return '—';
     const p = String(iso).slice(0, 10).split('-');
-    return p.length === 3 ? `${p[2]}/${p[1]}/${p[0]}` : iso;
+    if (p.length !== 3) return iso;
+    return `${p[2]}/${p[1]}/${p[0]}`;
   }
 
   function fmtDateTimeBR(isoDate, time) {
@@ -107,7 +147,7 @@
 
   function parseDateTime(isoDate, time) {
     if (!isoDate) return null;
-    const t = /^\d{2}:\d{2}/.test(time || '') ? time.slice(0, 5) : '00:00';
+    const t = time && /^\d{2}:\d{2}/.test(time) ? time.slice(0, 5) : '00:00';
     const d = new Date(`${isoDate}T${t}:00`);
     return Number.isNaN(d.getTime()) ? null : d;
   }
@@ -150,18 +190,46 @@
     return window.confirm(message);
   }
 
+  function showKmError(message) {
+    toast(message, 'error');
+    const el = $('saidaKmAtualNovo') || $('novoKm');
+    if (!el) return;
+    el.classList.add('input-error');
+    el.setCustomValidity(message);
+    el.focus();
+    if (typeof el.reportValidity === 'function') el.reportValidity();
+  }
+
+  function clearKmError() {
+    const el = $('saidaKmAtualNovo') || $('novoKm');
+    if (!el) return;
+    el.classList.remove('input-error');
+    el.setCustomValidity('');
+  }
+
   // -------------------- Persistência local --------------------
   function loadLocal() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return defaultData();
       const parsed = JSON.parse(raw);
+      const savedCfg = parsed.config || {};
+      const mergedCfg = {
+        ...defaultConfig,
+        ...savedCfg,
+        sheetsUrl: (savedCfg.sheetsUrl || '').trim() || defaultConfig.sheetsUrl,
+        baseAddress: (savedCfg.baseAddress || '').trim() || defaultConfig.baseAddress,
+        empresa: (savedCfg.empresa || '').trim() || defaultConfig.empresa,
+        veiculo: (savedCfg.veiculo || '').trim() || defaultConfig.veiculo,
+        placa: (savedCfg.placa || '').trim() || defaultConfig.placa,
+        modo: savedCfg.modo || defaultConfig.modo
+      };
       return {
         drivers: Array.isArray(parsed.drivers) ? parsed.drivers : [],
         trips: Array.isArray(parsed.trips) ? parsed.trips : [],
         maintenances: Array.isArray(parsed.maintenances) ? parsed.maintenances : [],
         fines: Array.isArray(parsed.fines) ? parsed.fines : [],
-        config: { ...defaultConfig, ...(parsed.config || {}) }
+        config: mergedCfg
       };
     } catch (e) {
       console.warn('Erro ao carregar dados locais:', e);
@@ -170,7 +238,11 @@
   }
 
   function saveLocal() {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+    } catch (e) {
+      console.warn('Erro ao salvar dados locais:', e);
+    }
   }
 
   function setAndPersist(mutator) {
@@ -179,9 +251,10 @@
     refreshAll();
   }
 
-  // -------------------- Google Sheets (Apps Script) --------------------
+  // -------------------- API Google Sheets (Apps Script) --------------------
   function getSheetsUrl() {
-    return (db.config.sheetsUrl || '').trim();
+    const raw = (db.config.sheetsUrl || '').trim();
+    return raw.startsWith('COLAR_AQUI_') ? '' : raw;
   }
 
   function sheetsEnabled() {
@@ -215,8 +288,15 @@
     });
     const text = await res.text();
     let data;
-    try { data = JSON.parse(text); } catch { throw new Error('Resposta inválida do Apps Script.'); }
-    if (!res.ok || data.ok === false) throw new Error(data.error || ('Erro HTTP ' + res.status));
+    try {
+      data = JSON.parse(text);
+    } catch {
+      const snippet = String(text || '').slice(0, 120).replace(/\s+/g, ' ').trim();
+      throw new Error('Resposta inválida do Apps Script.' + (snippet ? ' Retorno: ' + snippet : ''));
+    }
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.error || ('Erro HTTP ' + res.status));
+    }
     return data;
   }
 
@@ -224,7 +304,10 @@
     const url = getSheetsUrl();
     if (!url) throw new Error('URL não configurada.');
     const sep = url.includes('?') ? '&' : '?';
-    const res = await fetchWithTimeout(`${url}${sep}action=ping&_=${Date.now()}`, { method: 'GET', cache: 'no-store' });
+    const res = await fetchWithTimeout(`${url}${sep}action=ping&_=${Date.now()}`, {
+      method: 'GET',
+      cache: 'no-store'
+    });
     const data = await res.json();
     if (!data.ok) throw new Error(data.error || 'Falha no ping.');
     return data;
@@ -232,35 +315,68 @@
 
   async function syncToSheets(action, sheet, record) {
     if (!sheetsEnabled()) return { skipped: true };
-    return sheetsRequest({ action, sheet, record });
+    try {
+      const payloadRecord = action === 'upsertConfig'
+        ? { ...record, atualizadoEm: new Date().toISOString() }
+        : record;
+      const result = await sheetsRequest({ action, sheet, record: payloadRecord });
+      setPendingPush(false);
+      return result;
+    } catch (err) {
+      setPendingPush(true);
+      throw err;
+    }
   }
 
   async function syncDeleteToSheets(sheet, id) {
     if (!sheetsEnabled()) return { skipped: true };
-    return sheetsRequest({ action: 'delete', sheet, id });
+    try {
+      const result = await sheetsRequest({ action: 'delete', sheet, id });
+      setPendingPush(false);
+      return result;
+    } catch (err) {
+      setPendingPush(true);
+      throw err;
+    }
   }
 
   async function pushAllToSheets() {
     if (!getSheetsUrl()) throw new Error('Configure a URL do Apps Script primeiro.');
-    return sheetsRequest({
-      action: 'syncAll',
-      data: {
-        Motoristas: db.drivers,
-        Saidas: db.trips,
-        Manutencoes: db.maintenances,
-        Multas: db.fines,
-        Config: [{ ...db.config, atualizadoEm: new Date().toISOString() }]
-      }
-    });
+    try {
+      const result = await sheetsRequest({
+        action: 'syncAll',
+        data: {
+          Motoristas: db.drivers,
+          Saidas: db.trips,
+          Manutencoes: db.maintenances,
+          Multas: db.fines,
+          Config: [{ ...db.config, atualizadoEm: new Date().toISOString() }]
+        }
+      });
+      setPendingPush(false);
+      return result;
+    } catch (err) {
+      setPendingPush(true);
+      throw err;
+    }
   }
 
   async function pullFromSheets() {
     if (!getSheetsUrl()) throw new Error('Configure a URL do Apps Script primeiro.');
     const url = getSheetsUrl();
     const sep = url.includes('?') ? '&' : '?';
-    const res = await fetchWithTimeout(`${url}${sep}action=listAll&_=${Date.now()}`, { method: 'GET', cache: 'no-store' });
-    const data = await res.json();
-    if (!data.ok) throw new Error(data.error || 'Falha ao carregar planilha.');
+    const res = await fetchWithTimeout(`${url}${sep}action=listAll&_=${Date.now()}`, {
+      method: 'GET',
+      cache: 'no-store'
+    });
+    const text = await res.text();
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new Error('Resposta inválida do Apps Script ao listar dados.');
+    }
+    if (!res.ok || data.ok === false) throw new Error(data.error || ('Erro HTTP ' + res.status));
     return data.data || {};
   }
 
@@ -271,17 +387,25 @@
     if (['false', '0', 'nao', 'não'].includes(s)) return false;
     return def;
   }
-  function asStr(v) { return v === null || v === undefined ? '' : String(v); }
+
+  function asStr(v) {
+    return v === null || v === undefined ? '' : String(v);
+  }
+
   function asNum(v) {
-    if (v === '' || v === null || v === undefined) return '';
+    if (!hasVal(v)) return '';
     const n = toNumber(v);
     return Number.isFinite(n) ? n : '';
   }
-  function hasVal(v) { return v !== '' && v !== null && v !== undefined; }
 
   function normalizeSheetDate(v) {
     if (!hasVal(v)) return '';
+    if (typeof v === 'object' && v instanceof Date) {
+      const off = v.getTimezoneOffset();
+      return new Date(v.getTime() - off * 60000).toISOString().slice(0, 10);
+    }
     const s = String(v).trim();
+    if (!s) return '';
     if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
     const m = s.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
     if (m) return `${m[3]}-${m[2]}-${m[1]}`;
@@ -301,38 +425,72 @@
 
   function normalizeFromSheets(raw) {
     const drivers = Array.isArray(raw.Motoristas) ? raw.Motoristas.map(r => ({
-      id: asStr(r.id), nome: asStr(r.nome), cnh: asStr(r.cnh), categoria: asStr(r.categoria),
-      validadeCnh: normalizeSheetDate(r.validadeCnh), telefone: asStr(r.telefone), setor: asStr(r.setor),
-      ativo: asBool(r.ativo, true), criadoEm: asStr(r.criadoEm), atualizadoEm: asStr(r.atualizadoEm)
+      id: asStr(r.id),
+      nome: asStr(r.nome),
+      cnh: asStr(r.cnh),
+      categoria: asStr(r.categoria),
+      validadeCnh: normalizeSheetDate(r.validadeCnh),
+      telefone: asStr(r.telefone),
+      setor: asStr(r.setor),
+      ativo: asBool(r.ativo, true),
+      criadoEm: asStr(r.criadoEm),
+      atualizadoEm: asStr(r.atualizadoEm)
     })).filter(r => r.id && r.nome) : [];
 
     const trips = Array.isArray(raw.Saidas) ? raw.Saidas.map(r => ({
-      id: asStr(r.id), status: asStr(r.status) || 'Aberta',
-      motoristaId: asStr(r.motoristaId), motoristaNome: asStr(r.motoristaNome),
-      dataSaida: normalizeSheetDate(r.dataSaida), horaSaida: normalizeSheetTime(r.horaSaida),
-      kmInicial: asNum(r.kmInicial), origem: asStr(r.origem), destino: asStr(r.destino),
-      finalidade: asStr(r.finalidade), distanciaPrevistaKm: asNum(r.distanciaPrevistaKm),
+      id: asStr(r.id),
+      status: asStr(r.status) || 'Aberta',
+      motoristaId: asStr(r.motoristaId),
+      motoristaNome: asStr(r.motoristaNome),
+      dataSaida: normalizeSheetDate(r.dataSaida),
+      horaSaida: normalizeSheetTime(r.horaSaida),
+      kmInicial: asNum(r.kmInicial),
+      origem: asStr(r.origem),
+      destino: asStr(r.destino),
+      finalidade: asStr(r.finalidade),
+      distanciaPrevistaKm: asNum(r.distanciaPrevistaKm),
       observacoesSaida: asStr(r.observacoesSaida),
-      dataRetorno: normalizeSheetDate(r.dataRetorno), horaRetorno: normalizeSheetTime(r.horaRetorno),
-      kmFinal: asNum(r.kmFinal), kmPercorrido: asNum(r.kmPercorrido), kmAdicional: asNum(r.kmAdicional),
-      distanciaTotalKm: asNum(r.distanciaTotalKm), houveAlteracaoTrajeto: asBool(r.houveAlteracaoTrajeto, false),
-      pontosAdicionais: asStr(r.pontosAdicionais), distanciaRecalculadaKm: asNum(r.distanciaRecalculadaKm),
-      descricaoAlteracao: asStr(r.descricaoAlteracao), observacoesRetorno: asStr(r.observacoesRetorno),
-      criadoEm: asStr(r.criadoEm), atualizadoEm: asStr(r.atualizadoEm)
+      dataRetorno: normalizeSheetDate(r.dataRetorno),
+      horaRetorno: normalizeSheetTime(r.horaRetorno),
+      kmFinal: asNum(r.kmFinal),
+      kmPercorrido: asNum(r.kmPercorrido),
+      kmAdicional: asNum(r.kmAdicional),
+      distanciaTotalKm: asNum(r.distanciaTotalKm),
+      houveAlteracaoTrajeto: asBool(r.houveAlteracaoTrajeto, false),
+      pontosAdicionais: asStr(r.pontosAdicionais),
+      distanciaRecalculadaKm: asNum(r.distanciaRecalculadaKm),
+      descricaoAlteracao: asStr(r.descricaoAlteracao),
+      observacoesRetorno: asStr(r.observacoesRetorno),
+      criadoEm: asStr(r.criadoEm),
+      atualizadoEm: asStr(r.atualizadoEm)
     })).filter(r => r.id) : [];
 
     const maintenances = Array.isArray(raw.Manutencoes) ? raw.Manutencoes.map(r => ({
-      id: asStr(r.id), tipo: asStr(r.tipo), data: normalizeSheetDate(r.data), km: asNum(r.km),
-      custo: asNum(r.custo), oficina: asStr(r.oficina), observacoes: asStr(r.observacoes),
-      criadoEm: asStr(r.criadoEm), atualizadoEm: asStr(r.atualizadoEm)
+      id: asStr(r.id),
+      tipo: asStr(r.tipo),
+      data: normalizeSheetDate(r.data),
+      km: asNum(r.km),
+      custo: asNum(r.custo),
+      oficina: asStr(r.oficina),
+      observacoes: asStr(r.observacoes),
+      criadoEm: asStr(r.criadoEm),
+      atualizadoEm: asStr(r.atualizadoEm)
     })).filter(r => r.id) : [];
 
     const fines = Array.isArray(raw.Multas) ? raw.Multas.map(r => ({
-      id: asStr(r.id), data: normalizeSheetDate(r.data), hora: normalizeSheetTime(r.hora),
-      local: asStr(r.local), valor: asNum(r.valor), pontos: asNum(r.pontos),
-      descricao: asStr(r.descricao), motoristaId: asStr(r.motoristaId), motoristaNome: asStr(r.motoristaNome),
-      situacao: asStr(r.situacao) || 'Pendente', observacoes: asStr(r.observacoes),
-      criadoEm: asStr(r.criadoEm), atualizadoEm: asStr(r.atualizadoEm)
+      id: asStr(r.id),
+      data: normalizeSheetDate(r.data),
+      hora: normalizeSheetTime(r.hora),
+      local: asStr(r.local),
+      valor: asNum(r.valor),
+      pontos: asNum(r.pontos),
+      descricao: asStr(r.descricao),
+      motoristaId: asStr(r.motoristaId),
+      motoristaNome: asStr(r.motoristaNome),
+      situacao: asStr(r.situacao) || 'Pendente',
+      observacoes: asStr(r.observacoes),
+      criadoEm: asStr(r.criadoEm),
+      atualizadoEm: asStr(r.atualizadoEm)
     })).filter(r => r.id) : [];
 
     const cfgRaw = Array.isArray(raw.Config) && raw.Config[0] ? raw.Config[0] : null;
@@ -360,33 +518,67 @@
     return { drivers, trips, maintenances, fines, config };
   }
 
-  async function pullFromSheetsAndApply({ silent = false } = {}) {
+  function dataSignature(data) {
+    return JSON.stringify({
+      drivers: data.drivers,
+      trips: data.trips,
+      maintenances: data.maintenances,
+      fines: data.fines,
+      config: { ...data.config, atualizadoEm: '' }
+    });
+  }
+
+  async function pullFromSheetsAndApply({ silent = false, skipIfSame = false } = {}) {
     if (!sheetsEnabled()) {
       if (!silent) toast('Google Sheets não está configurado/ativo.', 'warn');
       return false;
     }
     const raw = await pullFromSheets();
     const normalized = normalizeFromSheets(raw);
+
     const sheetHasData = normalized.drivers.length || normalized.trips.length || normalized.maintenances.length || normalized.fines.length;
     const localHasData = db.drivers.length || db.trips.length || db.maintenances.length || db.fines.length;
     if (!sheetHasData && localHasData) {
-      if (!silent) setSyncStatus('Planilha vazia. Use "Enviar dados locais" para publicar os dados atuais.', false);
+      if (!silent) setSyncStatus('Planilha vazia. Use "Enviar dados locais" para publicar.', false);
       return false;
     }
-    db.drivers = normalized.drivers;
-    db.trips = normalized.trips;
-    db.maintenances = normalized.maintenances;
-    db.fines = normalized.fines;
-    db.config = { ...db.config, ...normalized.config, sheetsUrl: db.config.sheetsUrl, modo: db.config.modo };
+
+    const nextConfig = {
+      ...db.config,
+      ...normalized.config,
+      sheetsUrl: db.config.sheetsUrl,
+      modo: db.config.modo
+    };
+    const next = {
+      drivers: normalized.drivers,
+      trips: normalized.trips,
+      maintenances: normalized.maintenances,
+      fines: normalized.fines,
+      config: nextConfig
+    };
+
+    if (skipIfSame && dataSignature(next) === dataSignature(db)) {
+      setSyncStatus('Sincronizado com a planilha em ' + new Date().toLocaleTimeString('pt-BR') + '.', false);
+      return true;
+    }
+
+    db.drivers = next.drivers;
+    db.trips = next.trips;
+    db.maintenances = next.maintenances;
+    db.fines = next.fines;
+    db.config = nextConfig;
     saveLocal();
     refreshAll();
-    setSyncStatus('Dados atualizados da planilha em ' + new Date().toLocaleString('pt-BR') + '.', false);
+    setSyncStatus('Dados atualizados da planilha em ' + new Date().toLocaleTimeString('pt-BR') + '.', false);
     return true;
   }
 
   function setSyncStatus(msg, isError) {
     const el = $('syncStatus');
-    if (el) { el.textContent = msg; el.style.color = isError ? '#b33a2e' : ''; }
+    if (el) {
+      el.textContent = msg;
+      el.style.color = isError ? '#b33a2e' : '';
+    }
     const foot = $('footerSync');
     if (foot) foot.textContent = msg;
   }
@@ -402,11 +594,27 @@
     'config': 'Configurações'
   };
 
+  function openSidebar() {
+    $('sidebar')?.classList.add('open');
+    $('sidebarOverlay')?.classList.add('show');
+    $('menuToggle')?.setAttribute('aria-expanded', 'true');
+  }
+
+  function closeSidebar() {
+    $('sidebar')?.classList.remove('open');
+    $('sidebarOverlay')?.classList.remove('show');
+    $('menuToggle')?.setAttribute('aria-expanded', 'false');
+  }
+
   function goToPage(page) {
-    const target = pageTitles[page] ? page : 'painel';
+    let target = page || 'painel';
+    if (target === 'fechar-saida' || target === 'fechar') target = 'nova-saida';
+    if (!pageTitles[target]) target = 'painel';
+
+    $$('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.page === target));
     $$('.page').forEach(p => p.classList.toggle('active', p.id === 'page-' + target));
-    $$('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.page === target));
-    $('pageTitle').textContent = pageTitles[target];
+    const titleEl = $('pageTitle');
+    if (titleEl) titleEl.textContent = pageTitles[target];
     closeSidebar();
 
     if (target === 'nova-saida') prepareNovaSaidaForm();
@@ -416,8 +624,8 @@
     if (target === 'multas') { renderMultas(); refreshMultaSugestao(); }
     if (target === 'config') renderConfig();
 
-    const desiredHash = '#/' + target;
-    if (location.hash !== desiredHash) history.replaceState(null, '', desiredHash);
+    const hash = '#/' + target;
+    if (location.hash !== hash) history.replaceState(null, '', hash);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
@@ -440,19 +648,10 @@
     goToPage(map[hash] || 'painel');
   }
 
-  function openSidebar() {
-    $('sidebar').classList.add('open');
-    $('sidebarOverlay').classList.add('show');
-    $('menuToggle').setAttribute('aria-expanded', 'true');
+  // -------------------- Cálculos / Consultas --------------------
+  function getCurrentKm() {
+    return toNumber(db.config.kmAtual);
   }
-  function closeSidebar() {
-    $('sidebar').classList.remove('open');
-    $('sidebarOverlay').classList.remove('show');
-    $('menuToggle').setAttribute('aria-expanded', 'false');
-  }
-
-  // -------------------- Consultas / Cálculos --------------------
-  function getCurrentKm() { return toNumber(db.config.kmAtual); }
 
   function getOpenTrips() {
     return db.trips
@@ -488,9 +687,8 @@
     function buildStatus({ name, lastKm, intervalKm, lastDate, intervalMonths }) {
       const nextKm = (toNumber(lastKm) && toNumber(intervalKm)) ? toNumber(lastKm) + toNumber(intervalKm) : null;
       const nextDate = (lastDate && toNumber(intervalMonths)) ? addMonths(lastDate, toNumber(intervalMonths)) : null;
-      let level = 'none';
+      let level = (nextKm !== null || nextDate) ? 'ok' : 'none';
       const reason = [];
-      if (nextKm !== null || nextDate) level = 'ok';
 
       if (nextKm !== null) {
         const rem = nextKm - kmAtual;
@@ -533,16 +731,19 @@
     fillDriverSelects();
     renderDashboard();
     renderFooter();
-    if ($('page-historico').classList.contains('active')) renderHistorico();
-    if ($('page-motoristas').classList.contains('active')) renderMotoristas();
-    if ($('page-manutencao').classList.contains('active')) { renderManutencaoBannerOnly(); renderManutencaoTable(); }
-    if ($('page-multas').classList.contains('active')) { renderMultas(); refreshMultaSugestao(); }
-    if ($('page-config').classList.contains('active')) renderConfig();
-    if ($('page-nova-saida').classList.contains('active')) prepareNovaSaidaForm();
+    if ($('page-historico')?.classList.contains('active')) renderHistorico();
+    if ($('page-motoristas')?.classList.contains('active')) renderMotoristas();
+    if ($('page-manutencao')?.classList.contains('active')) { renderManutencaoBannerOnly(); renderManutencaoTable(); }
+    if ($('page-multas')?.classList.contains('active')) { renderMultas(); refreshMultaSugestao(); }
+    if ($('page-config')?.classList.contains('active')) renderConfig();
+    if ($('page-nova-saida')?.classList.contains('active')) prepareNovaSaidaForm();
   }
 
   function renderFooter() {
-    $('footerVehicle').textContent = `${db.config.empresa || 'Grupo R Carvalho'} · ${db.config.veiculo || 'Classic 2015 1.0'}${db.config.placa ? ' · ' + db.config.placa : ''}`;
+    const el = $('footerVehicle');
+    if (el) {
+      el.textContent = `${db.config.empresa || 'Grupo R Carvalho'} · ${db.config.veiculo || 'Classic 2015 1.0'}${db.config.placa ? ' · ' + db.config.placa : ''}`;
+    }
   }
 
   function oilAlertText(item) {
@@ -557,7 +758,10 @@
     const banner = $('oilAlertBanner');
     if (!banner) return;
     banner.className = 'oil-alert-banner';
-    if (oil.level !== 'warn' && oil.level !== 'due') { banner.innerHTML = ''; return; }
+    if (oil.level !== 'warn' && oil.level !== 'due') {
+      banner.innerHTML = '';
+      return;
+    }
     banner.classList.add('show', 'level-' + oil.level);
     banner.innerHTML = `
       <div class="oil-alert-banner-icon">!</div>
@@ -572,21 +776,26 @@
     const { oil, review, kmAtual } = computeMaintenanceStatus();
     const openTrips = getOpenTrips();
 
-    $('statKm').textContent = kmAtual ? fmtKm(kmAtual) : '—';
-    $('sideVehicleKm').textContent = 'KM atual: ' + (kmAtual ? fmtKm(kmAtual) : '—');
-    $('statOpen').textContent = String(openTrips.length);
+    setValueSafe('statKm', '');
+    if ($('statKm')) $('statKm').textContent = kmAtual ? fmtKm(kmAtual) : '—';
+    if ($('sideVehicleKm')) $('sideVehicleKm').textContent = 'KM atual: ' + (kmAtual ? fmtKm(kmAtual) : '—');
+    if ($('statOpen')) $('statOpen').textContent = String(openTrips.length);
 
-    $('statOil').textContent = oil.nextKm ? fmtKmUnit(oil.nextKm) : (oil.nextDate ? fmtDateBR(oil.nextDate) : '—');
-    $('statOilMeta').textContent = oil.reason || 'Configure em Manutenção';
+    if ($('statOil')) $('statOil').textContent = oil.nextKm ? fmtKmUnit(oil.nextKm) : (oil.nextDate ? fmtDateBR(oil.nextDate) : '—');
+    if ($('statOilMeta')) $('statOilMeta').textContent = oil.reason || 'Configure em Manutenção';
     const oilCard = $('statOilCard');
-    oilCard.classList.remove('level-warn', 'level-due');
-    if (oil.level === 'warn' || oil.level === 'due') oilCard.classList.add('level-' + oil.level);
-    $('statOilAlert').textContent = oil.level === 'due' ? 'TROCA DE ÓLEO VENCIDA' : (oil.level === 'warn' ? 'TROCA DE ÓLEO PRÓXIMA' : '');
-
-    $('statReview').textContent = review.nextKm ? fmtKmUnit(review.nextKm) : (review.nextDate ? fmtDateBR(review.nextDate) : '—');
-    $('statReviewMeta').textContent = review.reason || 'Configure em Manutenção';
+    if (oilCard) {
+      oilCard.classList.remove('level-warn', 'level-due');
+      if (oil.level === 'warn' || oil.level === 'due') oilCard.classList.add('level-' + oil.level);
+    }
+    if ($('statOilAlert')) {
+      $('statOilAlert').textContent = oil.level === 'due' ? 'TROCA DE ÓLEO VENCIDA' : (oil.level === 'warn' ? 'TROCA DE ÓLEO PRÓXIMA' : '');
+    }
 
     renderManutencaoBannerOnly();
+
+    if ($('statReview')) $('statReview').textContent = review.nextKm ? fmtKmUnit(review.nextKm) : (review.nextDate ? fmtDateBR(review.nextDate) : '—');
+    if ($('statReviewMeta')) $('statReviewMeta').textContent = review.reason || 'Configure em Manutenção';
 
     const alerts = [];
     [oil, review].forEach(item => {
@@ -610,55 +819,63 @@
     if (pendingFines) {
       alerts.push({ type: 'warn', title: `${pendingFines} multa(s) pendente(s)`, text: 'Vincule ao motorista responsável pela data/hora.' });
     }
-    $('alertStack').innerHTML = alerts.map(a => `
-      <div class="alert alert-${a.type}">
-        <div class="alert-icon">!</div>
-        <div><p class="alert-title">${escapeHtml(a.title)}</p><p class="alert-text">${escapeHtml(a.text)}</p></div>
-      </div>
-    `).join('');
-
-    $('openTripsTable').innerHTML = openTrips.length
-      ? openTrips.map(t => `
-          <tr>
-            <td class="td-nowrap">${fmtDateTimeBR(t.dataSaida, t.horaSaida)}</td>
-            <td>${escapeHtml(getTripDriverName(t))}</td>
-            <td>${escapeHtml(t.destino || '—')}</td>
-            <td class="td-nowrap">${fmtKmUnit(t.kmInicial)}</td>
-            <td><button class="btn btn-ghost btn-xs" data-goto="nova-saida">Encerrar na saída</button></td>
-          </tr>
-        `).join('')
-      : '<tr><td colspan="5" class="empty-row">Nenhuma saída em aberto.</td></tr>';
-
-    $('maintenancePreview').innerHTML = [oil, review].map(item => `
-      <div class="maint-item">
-        <div>
-          <p class="maint-name">${escapeHtml(item.name)}</p>
-          <p class="maint-detail">
-            ${item.nextKm ? 'Próx. KM: <strong>' + fmtKmUnit(item.nextKm) + '</strong>' : 'Próx. KM: —'}
-            ${item.nextDate ? ' · Próx. data: <strong>' + fmtDateBR(item.nextDate) + '</strong>' : ''}
-            ${item.reason ? '<br><span class="td-muted">' + escapeHtml(item.reason) + '</span>' : ''}
-          </p>
+    if ($('alertStack')) {
+      $('alertStack').innerHTML = alerts.map(a => `
+        <div class="alert alert-${a.type}">
+          <div class="alert-icon">!</div>
+          <div><p class="alert-title">${escapeHtml(a.title)}</p><p class="alert-text">${escapeHtml(a.text)}</p></div>
         </div>
-        <div><span class="badge ${item.level === 'due' ? 'badge-danger' : item.level === 'warn' ? 'badge-warn' : item.level === 'ok' ? 'badge-closed' : 'badge-neutral'}">${item.level === 'due' ? 'Vencida' : item.level === 'warn' ? 'Próxima' : item.level === 'ok' ? 'Em dia' : 'Não configurada'}</span></div>
-      </div>
-    `).join('');
+      `).join('');
+    }
 
-    const recent = [...db.trips].sort((a, b) => (parseDateTime(b.dataSaida, b.horaSaida)?.getTime() || 0) - (parseDateTime(a.dataSaida, a.horaSaida)?.getTime() || 0)).slice(0, 8);
-    $('recentTripsTable').innerHTML = recent.length
-      ? recent.map(t => {
-        const total = calcTripTotal(t);
-        return `
+    if ($('openTripsTable')) {
+      $('openTripsTable').innerHTML = openTrips.length
+        ? openTrips.map(t => `
             <tr>
               <td class="td-nowrap">${fmtDateTimeBR(t.dataSaida, t.horaSaida)}</td>
               <td>${escapeHtml(getTripDriverName(t))}</td>
               <td>${escapeHtml(t.destino || '—')}</td>
               <td class="td-nowrap">${fmtKmUnit(t.kmInicial)}</td>
-              <td class="td-nowrap">${total !== null ? fmtKmUnit(total) : '—'}</td>
-              <td><span class="badge ${t.status === 'Aberta' ? 'badge-open' : 'badge-closed'}">${escapeHtml(t.status)}</span></td>
+              <td><button class="btn btn-ghost btn-xs" data-goto="nova-saida">Encerrar na saída</button></td>
             </tr>
-          `;
-      }).join('')
-      : '<tr><td colspan="6" class="empty-row">Nenhum registro ainda.</td></tr>';
+          `).join('')
+        : '<tr><td colspan="5" class="empty-row">Nenhuma saída em aberto.</td></tr>';
+    }
+
+    if ($('maintenancePreview')) {
+      $('maintenancePreview').innerHTML = [oil, review].map(item => `
+        <div class="maint-item">
+          <div>
+            <p class="maint-name">${escapeHtml(item.name)}</p>
+            <p class="maint-detail">
+              ${item.nextKm ? 'Próx. KM: <strong>' + fmtKmUnit(item.nextKm) + '</strong>' : 'Próx. KM: —'}
+              ${item.nextDate ? ' · Próx. data: <strong>' + fmtDateBR(item.nextDate) + '</strong>' : ''}
+              ${item.reason ? '<br><span class="td-muted">' + escapeHtml(item.reason) + '</span>' : ''}
+            </p>
+          </div>
+          <div><span class="badge ${item.level === 'due' ? 'badge-danger' : item.level === 'warn' ? 'badge-warn' : item.level === 'ok' ? 'badge-closed' : 'badge-neutral'}">${item.level === 'due' ? 'Vencida' : item.level === 'warn' ? 'Próxima' : item.level === 'ok' ? 'Em dia' : 'Não configurada'}</span></div>
+        </div>
+      `).join('');
+    }
+
+    if ($('recentTripsTable')) {
+      const recent = [...db.trips].sort((a, b) => (parseDateTime(b.dataSaida, b.horaSaida)?.getTime() || 0) - (parseDateTime(a.dataSaida, a.horaSaida)?.getTime() || 0)).slice(0, 8);
+      $('recentTripsTable').innerHTML = recent.length
+        ? recent.map(t => {
+          const total = calcTripTotal(t);
+          return `
+              <tr>
+                <td class="td-nowrap">${fmtDateTimeBR(t.dataSaida, t.horaSaida)}</td>
+                <td>${escapeHtml(getTripDriverName(t))}</td>
+                <td>${escapeHtml(t.destino || '—')}</td>
+                <td class="td-nowrap">${fmtKmUnit(t.kmInicial)}</td>
+                <td class="td-nowrap">${total !== null ? fmtKmUnit(total) : '—'}</td>
+                <td><span class="badge ${t.status === 'Aberta' ? 'badge-open' : 'badge-closed'}">${escapeHtml(t.status)}</span></td>
+              </tr>
+            `;
+        }).join('')
+        : '<tr><td colspan="6" class="empty-row">Nenhum registro ainda.</td></tr>';
+    }
   }
 
   // -------------------- Fluxo Unificado: Nova Saída --------------------
@@ -666,34 +883,37 @@
     const kmAtual = getCurrentKm();
     const prev = getLatestOpenTrip();
 
-    $('saidaKmInicial').value = kmAtual;
-    if (!$('saidaKmAtualNovo').value) $('saidaKmAtualNovo').value = kmAtual || '';
-    if (!$('saidaData').value) $('saidaData').value = todayISO();
-    $('saidaHora').value = sanitizeTimeHM($('saidaHora').value || nowTimeHM());
-    if (!$('saidaOrigem').value && db.config.baseAddress) $('saidaOrigem').value = db.config.baseAddress;
+    setValueSafe('saidaKmInicial', kmAtual);
+    if ($('saidaKmAtualNovo') && !$('saidaKmAtualNovo').value) $('saidaKmAtualNovo').value = kmAtual || '';
+    if ($('saidaData') && !$('saidaData').value) $('saidaData').value = todayISO();
+    if ($('saidaHora')) $('saidaHora').value = sanitizeTimeHM($('saidaHora').value || nowTimeHM());
+    if ($('saidaOrigem') && !$('saidaOrigem').value && db.config.baseAddress) $('saidaOrigem').value = db.config.baseAddress;
 
-    $('saidaContextoAnterior').innerHTML = prev
-      ? `<div class="trip-summary-grid">
-          <div><span class="summary-label">Saída anterior aberta</span><span class="summary-value">${escapeHtml(getTripDriverName(prev))}</span></div>
-          <div><span class="summary-label">Início</span><span class="summary-value">${fmtDateTimeBR(prev.dataSaida, prev.horaSaida)}</span></div>
-          <div><span class="summary-label">Destino</span><span class="summary-value">${escapeHtml(prev.destino || '—')}</span></div>
-          <div><span class="summary-label">KM inicial</span><span class="summary-value">${fmtKmUnit(prev.kmInicial)}</span></div>
-        </div>`
-      : '<p class="muted">Nenhuma saída em aberto no momento. O KM informado iniciará a nova saída.</p>';
+    if ($('saidaContextoAnterior')) {
+      $('saidaContextoAnterior').innerHTML = prev
+        ? `<div class="trip-summary-grid">
+            <div><span class="summary-label">Saída anterior aberta</span><span class="summary-value">${escapeHtml(getTripDriverName(prev))}</span></div>
+            <div><span class="summary-label">Início</span><span class="summary-value">${fmtDateTimeBR(prev.dataSaida, prev.horaSaida)}</span></div>
+            <div><span class="summary-label">Destino</span><span class="summary-value">${escapeHtml(prev.destino || '—')}</span></div>
+            <div><span class="summary-label">KM inicial</span><span class="summary-value">${fmtKmUnit(prev.kmInicial)}</span></div>
+          </div>`
+        : '<p class="muted">Nenhuma saída em aberto no momento. O KM informado iniciará a nova saída.</p>';
+    }
   }
 
   async function onSubmitNovaSaida(e) {
     e.preventDefault();
+    clearKmError();
+
     const motoristaNome = $('saidaMotorista').value.trim();
     const destino = $('saidaDestino').value.trim();
     const kmAnterior = getCurrentKm();
-    const kmNovoRaw = $('saidaKmAtualNovo').value;
-    const kmNovo = toNumber(kmNovoRaw);
+    const kmNovo = parseKmValue($('saidaKmAtualNovo').value);
 
     if (!motoristaNome) return toast('Informe o nome do motorista.', 'warn');
     if (!destino) return toast('Informe o destino.', 'warn');
-    if (kmNovoRaw === '' || kmNovo < kmAnterior) {
-      return toast(`O novo KM deve ser maior ou igual a ${fmtKmUnit(kmAnterior)}.`, 'error');
+    if (kmNovo === null || kmNovo < kmAnterior) {
+      return showKmError(`O novo KM deve ser maior ou igual a ${fmtKmUnit(kmAnterior)}.`);
     }
 
     const dataSaida = $('saidaData').value || todayISO();
@@ -781,11 +1001,11 @@
 
   // -------------------- Histórico / CSV --------------------
   function renderHistorico() {
-    const mot = $('filtroMotorista').value;
-    const status = $('filtroStatus').value;
-    const de = $('filtroDe').value;
-    const ate = $('filtroAte').value;
-    const busca = normalizeStr($('filtroBusca').value);
+    const mot = $('filtroMotorista')?.value || '';
+    const status = $('filtroStatus')?.value || '';
+    const de = $('filtroDe')?.value || '';
+    const ate = $('filtroAte')?.value || '';
+    const busca = normalizeStr($('filtroBusca')?.value || '');
 
     const rows = [...db.trips]
       .filter(t => {
@@ -801,24 +1021,26 @@
       })
       .sort((a, b) => (parseDateTime(b.dataSaida, b.horaSaida)?.getTime() || 0) - (parseDateTime(a.dataSaida, a.horaSaida)?.getTime() || 0));
 
-    $('historicoTable').innerHTML = rows.length
-      ? rows.map(t => {
-        const total = calcTripTotal(t);
-        return `
-            <tr>
-              <td class="td-nowrap">${fmtDateTimeBR(t.dataSaida, t.horaSaida)}</td>
-              <td class="td-nowrap">${t.dataRetorno ? fmtDateTimeBR(t.dataRetorno, t.horaRetorno) : '—'}</td>
-              <td>${escapeHtml(getTripDriverName(t))}</td>
-              <td><div>${escapeHtml(t.destino || '—')}</div><div class="td-muted" style="font-size:12px;">${escapeHtml(t.finalidade || '')}</div></td>
-              <td class="td-nowrap">${fmtKmUnit(t.kmInicial)}</td>
-              <td class="td-nowrap">${hasVal(t.kmFinal) ? fmtKmUnit(t.kmFinal) : '—'}</td>
-              <td class="td-nowrap">${total !== null ? fmtKmUnit(total) : '—'}</td>
-              <td><span class="badge ${t.status === 'Aberta' ? 'badge-open' : 'badge-closed'}">${escapeHtml(t.status)}</span></td>
-              <td><button class="btn btn-icon" data-del-trip="${escapeHtml(t.id)}">Excluir</button></td>
-            </tr>
-          `;
-      }).join('')
-      : '<tr><td colspan="9" class="empty-row">Nenhum registro encontrado.</td></tr>';
+    if ($('historicoTable')) {
+      $('historicoTable').innerHTML = rows.length
+        ? rows.map(t => {
+          const total = calcTripTotal(t);
+          return `
+              <tr>
+                <td class="td-nowrap">${fmtDateTimeBR(t.dataSaida, t.horaSaida)}</td>
+                <td class="td-nowrap">${t.dataRetorno ? fmtDateTimeBR(t.dataRetorno, t.horaRetorno) : '—'}</td>
+                <td>${escapeHtml(getTripDriverName(t))}</td>
+                <td><div>${escapeHtml(t.destino || '—')}</div><div class="td-muted" style="font-size:12px;">${escapeHtml(t.finalidade || '')}</div></td>
+                <td class="td-nowrap">${fmtKmUnit(t.kmInicial)}</td>
+                <td class="td-nowrap">${hasVal(t.kmFinal) ? fmtKmUnit(t.kmFinal) : '—'}</td>
+                <td class="td-nowrap">${total !== null ? fmtKmUnit(total) : '—'}</td>
+                <td><span class="badge ${t.status === 'Aberta' ? 'badge-open' : 'badge-closed'}">${escapeHtml(t.status)}</span></td>
+                <td><button class="btn btn-icon" data-del-trip="${escapeHtml(t.id)}">Excluir</button></td>
+              </tr>
+            `;
+        }).join('')
+        : '<tr><td colspan="9" class="empty-row">Nenhum registro encontrado.</td></tr>';
+    }
   }
 
   function exportCsv() {
@@ -839,6 +1061,7 @@
   // -------------------- Motoristas --------------------
   function renderMotoristas() {
     const tbody = $('motoristasTable');
+    if (!tbody) return;
     if (!db.drivers.length) {
       tbody.innerHTML = '<tr><td colspan="5" class="empty-row">Nenhum motorista cadastrado.</td></tr>';
       return;
@@ -882,8 +1105,10 @@
 
   // -------------------- Manutenção --------------------
   function renderManutencaoTable() {
+    const tbody = $('manutencaoTable');
+    if (!tbody) return;
     const rows = [...db.maintenances].sort((a, b) => (b.data || '').localeCompare(a.data || ''));
-    $('manutencaoTable').innerHTML = rows.length
+    tbody.innerHTML = rows.length
       ? rows.map(m => `
           <tr>
             <td class="td-nowrap">${fmtDateBR(m.data)}</td>
@@ -902,8 +1127,8 @@
   function refreshMultaSugestao() {
     const box = $('multaSugestao');
     if (!box) return;
-    const data = $('multaData').value;
-    const hora = $('multaHora').value || '12:00';
+    const data = $('multaData')?.value;
+    const hora = $('multaHora')?.value || '12:00';
     const target = parseDateTime(data, hora);
     if (!target) {
       box.className = 'suggestion-box';
@@ -918,7 +1143,9 @@
     if (match) {
       box.className = 'suggestion-box found';
       box.innerHTML = `Sugestão: <strong>${escapeHtml(getTripDriverName(match))}</strong> (${fmtDateTimeBR(match.dataSaida, match.horaSaida)}). <div class="suggestion-action"><button type="button" class="link-btn" id="btnAplicarSugestaoMulta">Usar este motorista</button></div>`;
-      $('btnAplicarSugestaoMulta').onclick = () => { $('multaMotorista').value = getTripDriverName(match); };
+      $('btnAplicarSugestaoMulta').onclick = () => {
+        if ($('multaMotorista')) $('multaMotorista').value = getTripDriverName(match);
+      };
     } else {
       box.className = 'suggestion-box';
       box.textContent = 'Nenhuma viagem encontrada para essa data/hora.';
@@ -926,8 +1153,10 @@
   }
 
   function renderMultas() {
+    const tbody = $('multasTable');
+    if (!tbody) return;
     const rows = [...db.fines].sort((a, b) => (b.data || '').localeCompare(a.data || ''));
-    $('multasTable').innerHTML = rows.length
+    tbody.innerHTML = rows.length
       ? rows.map(f => `
           <tr>
             <td class="td-nowrap">${fmtDateTimeBR(f.data, f.hora)}</td>
@@ -944,28 +1173,30 @@
   // -------------------- Configurações / QR / Backup --------------------
   function renderConfig() {
     const cfg = db.config;
-    $('cfgEmpresa').value = cfg.empresa || '';
-    $('cfgVeiculo').value = cfg.veiculo || '';
-    $('cfgPlaca').value = cfg.placa || '';
-    $('cfgModo').value = cfg.modo || 'auto';
-    $('cfgBaseAddress').value = cfg.baseAddress || '';
-    $('cfgSheetsUrl').value = cfg.sheetsUrl || '';
+    setValueSafe('cfgEmpresa', cfg.empresa || '');
+    setValueSafe('cfgVeiculo', cfg.veiculo || '');
+    setValueSafe('cfgPlaca', cfg.placa || '');
+    setValueSafe('cfgModo', cfg.modo || 'auto');
+    setValueSafe('cfgBaseAddress', cfg.baseAddress || '');
+    setValueSafe('cfgSheetsUrl', cfg.sheetsUrl || '');
 
-    $('cfgKmAtual').value = cfg.kmAtual || 0;
-    $('cfgKmUltimaTrocaOleo').value = cfg.kmUltimaTrocaOleo || 0;
-    $('cfgIntervaloOleoKm').value = cfg.intervaloOleoKm || 10000;
-    $('cfgDataUltimaTrocaOleo').value = cfg.dataUltimaTrocaOleo || '';
-    $('cfgIntervaloOleoMeses').value = cfg.intervaloOleoMeses || 6;
-    $('cfgKmUltimaRevisao').value = cfg.kmUltimaRevisao || 0;
-    $('cfgIntervaloRevisaoKm').value = cfg.intervaloRevisaoKm || 10000;
-    $('cfgDataUltimaRevisao').value = cfg.dataUltimaRevisao || '';
-    $('cfgIntervaloRevisaoMeses').value = cfg.intervaloRevisaoMeses || 12;
-    $('cfgAlertaAntecedenciaKm').value = cfg.alertaAntecedenciaKm || 0;
-    $('cfgAlertaAntecedenciaDias').value = cfg.alertaAntecedenciaDias || 0;
+    setValueSafe('cfgKmAtual', cfg.kmAtual || 0);
+    setValueSafe('cfgKmUltimaTrocaOleo', cfg.kmUltimaTrocaOleo || 0);
+    setValueSafe('cfgIntervaloOleoKm', cfg.intervaloOleoKm || 10000);
+    setValueSafe('cfgDataUltimaTrocaOleo', cfg.dataUltimaTrocaOleo || '');
+    setValueSafe('cfgIntervaloOleoMeses', cfg.intervaloOleoMeses || 6);
+    setValueSafe('cfgKmUltimaRevisao', cfg.kmUltimaRevisao || 0);
+    setValueSafe('cfgIntervaloRevisaoKm', cfg.intervaloRevisaoKm || 10000);
+    setValueSafe('cfgDataUltimaRevisao', cfg.dataUltimaRevisao || '');
+    setValueSafe('cfgIntervaloRevisaoMeses', cfg.intervaloRevisaoMeses || 12);
+    setValueSafe('cfgAlertaAntecedenciaKm', cfg.alertaAntecedenciaKm || 0);
+    setValueSafe('cfgAlertaAntecedenciaDias', cfg.alertaAntecedenciaDias || 0);
 
     const url = location.href.split('#')[0] + '#/nova-saida';
-    $('qrUrlInput').value = url;
-    $('qrImage').src = 'https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=' + encodeURIComponent(url);
+    setValueSafe('qrUrlInput', url);
+    if ($('qrImage')) {
+      $('qrImage').src = 'https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=' + encodeURIComponent(url);
+    }
   }
 
   // -------------------- Distância (OSRM / Nominatim) --------------------
@@ -977,53 +1208,59 @@
   }
 
   async function calcularDistancia() {
-    const origem = ($('saidaOrigem').value || db.config.baseAddress || '').trim();
-    const destino = $('saidaDestino').value.trim();
+    const origem = ($('saidaOrigem')?.value || db.config.baseAddress || '').trim();
+    const destino = $('saidaDestino')?.value.trim();
     if (!origem || !destino) return toast('Informe origem e destino para calcular.', 'warn');
     try {
-      $('distanciaHint').textContent = 'Calculando rota...';
+      if ($('distanciaHint')) $('distanciaHint').textContent = 'Calculando rota...';
       const [a, b] = await Promise.all([geocode(origem), geocode(destino)]);
       const res = await fetchWithTimeout(`https://router.project-osrm.org/route/v1/driving/${a.lon},${a.lat};${b.lon},${b.lat}?overview=false`);
       const data = await res.json();
       const meters = data?.routes?.[0]?.distance;
       if (!meters) throw new Error('Rota indisponível.');
       const km = Number((meters / 1000).toFixed(1));
-      $('saidaDistancia').value = km;
-      $('distanciaHint').textContent = `Distância estimada: ${fmtKmUnit(km)}.`;
+      setValueSafe('saidaDistancia', km);
+      if ($('distanciaHint')) $('distanciaHint').textContent = `Distância estimada: ${fmtKmUnit(km)}.`;
     } catch (err) {
-      $('distanciaHint').textContent = 'Não foi possível calcular automaticamente.';
+      if ($('distanciaHint')) $('distanciaHint').textContent = 'Não foi possível calcular automaticamente.';
       toast(err.message, 'warn');
     }
   }
 
   // -------------------- Eventos --------------------
   function bindEvents() {
-    $('nav').addEventListener('click', (e) => {
+    $('nav')?.addEventListener('click', (e) => {
       const btn = e.target.closest('.nav-item');
       if (btn) goToPage(btn.dataset.page);
     });
+
     document.addEventListener('click', (e) => {
       const goto = e.target.closest('[data-goto]');
       if (goto) goToPage(goto.dataset.goto);
     });
 
-    $('menuToggle').addEventListener('click', () => {
-      $('sidebar').classList.contains('open') ? closeSidebar() : openSidebar();
+    $('menuToggle')?.addEventListener('click', () => {
+      $('sidebar')?.classList.contains('open') ? closeSidebar() : openSidebar();
     });
-    $('sidebarOverlay').addEventListener('click', closeSidebar);
-    $('quickExitBtn').addEventListener('click', () => goToPage('nova-saida'));
-    $('btnAgoraSaida').addEventListener('click', () => { $('saidaHora').value = nowTimeHM(); });
-    $('btnCalcularDistancia').addEventListener('click', calcularDistancia);
-    $('btnLimparSaida').addEventListener('click', () => { $('formNovaSaida').reset(); prepareNovaSaidaForm(); });
-    $('formNovaSaida').addEventListener('submit', onSubmitNovaSaida);
+    $('sidebarOverlay')?.addEventListener('click', closeSidebar);
+    $('quickExitBtn')?.addEventListener('click', () => goToPage('nova-saida'));
+    $('btnAgoraSaida')?.addEventListener('click', () => setValueSafe('saidaHora', nowTimeHM()));
+    $('btnCalcularDistancia')?.addEventListener('click', calcularDistancia);
+    $('btnLimparSaida')?.addEventListener('click', () => {
+      $('formNovaSaida')?.reset();
+      clearKmError();
+      prepareNovaSaidaForm();
+    });
+    $('saidaKmAtualNovo')?.addEventListener('input', clearKmError);
+    $('formNovaSaida')?.addEventListener('submit', onSubmitNovaSaida);
 
     ['filtroMotorista', 'filtroStatus', 'filtroDe', 'filtroAte', 'filtroBusca'].forEach(id => {
-      $(id).addEventListener('input', renderHistorico);
-      $(id).addEventListener('change', renderHistorico);
+      $(id)?.addEventListener('input', renderHistorico);
+      $(id)?.addEventListener('change', renderHistorico);
     });
-    $('btnExportCsv').addEventListener('click', exportCsv);
+    $('btnExportCsv')?.addEventListener('click', exportCsv);
 
-    $('formMotorista').addEventListener('submit', async (e) => {
+    $('formMotorista')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const nome = $('motoristaNome').value.trim();
       if (!nome) return toast('Informe o nome do motorista.', 'warn');
@@ -1053,22 +1290,25 @@
       $('motoristaId').value = '';
       toast('Motorista salvo.', 'success');
     });
-    $('btnLimparMotorista').addEventListener('click', () => { $('formMotorista').reset(); $('motoristaId').value = ''; });
+    $('btnLimparMotorista')?.addEventListener('click', () => {
+      $('formMotorista')?.reset();
+      setValueSafe('motoristaId', '');
+    });
 
-    $('motoristasTable').addEventListener('click', async (e) => {
+    $('motoristasTable')?.addEventListener('click', async (e) => {
       const editId = e.target.dataset.editDriver;
       const delId = e.target.dataset.delDriver;
       if (editId) {
         const d = db.drivers.find(x => x.id === editId);
         if (!d) return;
-        $('motoristaId').value = d.id;
-        $('motoristaNome').value = d.nome;
-        $('motoristaCnh').value = d.cnh || '';
-        $('motoristaCategoria').value = d.categoria || '';
-        $('motoristaValidade').value = d.validadeCnh || '';
-        $('motoristaTelefone').value = d.telefone || '';
-        $('motoristaSetor').value = d.setor || '';
-        $('motoristaAtivo').value = String(d.ativo !== false);
+        setValueSafe('motoristaId', d.id);
+        setValueSafe('motoristaNome', d.nome);
+        setValueSafe('motoristaCnh', d.cnh || '');
+        setValueSafe('motoristaCategoria', d.categoria || '');
+        setValueSafe('motoristaValidade', d.validadeCnh || '');
+        setValueSafe('motoristaTelefone', d.telefone || '');
+        setValueSafe('motoristaSetor', d.setor || '');
+        setValueSafe('motoristaAtivo', String(d.ativo !== false));
       }
       if (delId && confirmAction('Excluir este motorista?')) {
         setAndPersist((state) => { state.drivers = state.drivers.filter(x => x.id !== delId); });
@@ -1077,7 +1317,7 @@
       }
     });
 
-    $('historicoTable').addEventListener('click', async (e) => {
+    $('historicoTable')?.addEventListener('click', async (e) => {
       const delId = e.target.dataset.delTrip;
       if (delId && confirmAction('Excluir este registro do histórico?')) {
         setAndPersist((state) => { state.trips = state.trips.filter(x => x.id !== delId); });
@@ -1086,7 +1326,7 @@
       }
     });
 
-    $('formConfigManutencao').addEventListener('submit', async (e) => {
+    $('formConfigManutencao')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const nowIso = new Date().toISOString();
       setAndPersist((state) => {
@@ -1110,7 +1350,7 @@
       toast('Alertas de manutenção salvos.', 'success');
     });
 
-    $('formManutencao').addEventListener('submit', async (e) => {
+    $('formManutencao')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const tipo = $('manutencaoTipo').value;
       const data = $('manutencaoData').value || todayISO();
@@ -1148,7 +1388,7 @@
       toast('Manutenção registrada.', 'success');
     });
 
-    $('manutencaoTable').addEventListener('click', async (e) => {
+    $('manutencaoTable')?.addEventListener('click', async (e) => {
       const delId = e.target.dataset.delMaint;
       if (delId && confirmAction('Excluir esta manutenção?')) {
         setAndPersist((state) => { state.maintenances = state.maintenances.filter(x => x.id !== delId); });
@@ -1156,8 +1396,8 @@
       }
     });
 
-    ['multaData', 'multaHora'].forEach(id => $(id).addEventListener('change', refreshMultaSugestao));
-    $('formMulta').addEventListener('submit', async (e) => {
+    ['multaData', 'multaHora'].forEach(id => $(id)?.addEventListener('change', refreshMultaSugestao));
+    $('formMulta')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const nowIso = new Date().toISOString();
       const record = {
@@ -1181,11 +1421,11 @@
       });
       if (sheetsEnabled()) { try { await syncToSheets('append', 'Multas', record); } catch { } }
       $('formMulta').reset();
-      $('multaId').value = '';
+      setValueSafe('multaId', '');
       toast('Multa salva.', 'success');
     });
 
-    $('multasTable').addEventListener('click', async (e) => {
+    $('multasTable')?.addEventListener('click', async (e) => {
       const delId = e.target.dataset.delFine;
       if (delId && confirmAction('Excluir esta multa?')) {
         setAndPersist((state) => { state.fines = state.fines.filter(x => x.id !== delId); });
@@ -1193,7 +1433,7 @@
       }
     });
 
-    $('formConfig').addEventListener('submit', async (e) => {
+    $('formConfig')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const nowIso = new Date().toISOString();
       setAndPersist((state) => {
@@ -1212,7 +1452,7 @@
       toast('Configurações salvas.', 'success');
     });
 
-    $('btnTestSheets').addEventListener('click', async () => {
+    $('btnTestSheets')?.addEventListener('click', async () => {
       try {
         const res = await sheetsPing();
         setSyncStatus(res.message || 'Conectado!', false);
@@ -1222,21 +1462,38 @@
         toast(err.message, 'error');
       }
     });
-    $('btnPullSheets').addEventListener('click', async () => {
-      try { await pullFromSheetsAndApply(); toast('Dados baixados da planilha.', 'success'); }
-      catch (err) { setSyncStatus(err.message, true); toast(err.message, 'error'); }
-    });
-    $('btnPushSheets').addEventListener('click', async () => {
-      try { await pushAllToSheets(); setSyncStatus('Dados locais enviados em ' + new Date().toLocaleTimeString('pt-BR'), false); toast('Dados enviados para a planilha.', 'success'); }
-      catch (err) { setSyncStatus(err.message, true); toast(err.message, 'error'); }
+
+    $('btnPullSheets')?.addEventListener('click', async () => {
+      try {
+        await pullFromSheetsAndApply();
+        toast('Dados baixados da planilha.', 'success');
+      } catch (err) {
+        setSyncStatus(err.message, true);
+        toast(err.message, 'error');
+      }
     });
 
-    $('btnCopyQr').addEventListener('click', async () => {
-      try { await navigator.clipboard.writeText($('qrUrlInput').value); toast('Link copiado.', 'success'); }
-      catch { toast('Copie manualmente o link.', 'info'); }
+    $('btnPushSheets')?.addEventListener('click', async () => {
+      try {
+        await pushAllToSheets();
+        setSyncStatus('Dados locais enviados em ' + new Date().toLocaleTimeString('pt-BR'), false);
+        toast('Dados enviados para a planilha.', 'success');
+      } catch (err) {
+        setSyncStatus(err.message, true);
+        toast(err.message, 'error');
+      }
     });
 
-    $('btnExportJson').addEventListener('click', () => {
+    $('btnCopyQr')?.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText($('qrUrlInput').value);
+        toast('Link copiado.', 'success');
+      } catch {
+        toast('Copie manualmente o link.', 'info');
+      }
+    });
+
+    $('btnExportJson')?.addEventListener('click', () => {
       const blob = new Blob([JSON.stringify(db, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -1246,7 +1503,7 @@
       URL.revokeObjectURL(url);
     });
 
-    $('importJsonInput').addEventListener('change', async (e) => {
+    $('importJsonInput')?.addEventListener('change', async (e) => {
       const file = e.target.files?.[0];
       if (!file) return;
       try {
@@ -1267,9 +1524,10 @@
       e.target.value = '';
     });
 
-    $('btnResetLocal').addEventListener('click', () => {
+    $('btnResetLocal')?.addEventListener('click', () => {
       if (!confirmAction('Apagar todos os dados locais deste navegador?')) return;
       localStorage.removeItem(STORAGE_KEY);
+      setPendingPush(false);
       db = defaultData();
       refreshAll();
       toast('Dados locais apagados.', 'info');
@@ -1282,19 +1540,48 @@
   function startClock() {
     const tick = () => {
       const d = new Date();
-      $('liveClock').textContent = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+      const el = $('liveClock');
+      if (el) el.textContent = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
     };
     tick();
     setInterval(tick, 15000);
   }
 
-  document.addEventListener('DOMContentLoaded', () => {
+  async function runAutoSyncCycle() {
+    if (!sheetsEnabled() || syncInFlight || document.hidden) return;
+    syncInFlight = true;
+    try {
+      if (pendingPush) {
+        await pushAllToSheets();
+      }
+      await pullFromSheetsAndApply({ silent: true, skipIfSame: true });
+    } catch {
+      // mantém operação offline silenciosa no ciclo automático
+    } finally {
+      syncInFlight = false;
+    }
+  }
+
+  document.addEventListener('DOMContentLoaded', async () => {
     bindEvents();
     startClock();
+    saveLocal();
     refreshAll();
     handleHash();
+
     if (sheetsEnabled()) {
-      pullFromSheetsAndApply({ silent: true }).catch(() => { });
+      setSyncStatus('Conectando ao Google Sheets...', false);
+      try {
+        await sheetsPing();
+        const pulled = await pullFromSheetsAndApply({ silent: true });
+        if (!pulled) {
+          await syncToSheets('upsertConfig', 'Config', { ...db.config, atualizadoEm: new Date().toISOString() });
+          setSyncStatus('Conectado e configurado automaticamente.', false);
+        }
+      } catch {
+        setSyncStatus('Modo offline/local (Sheets indisponível no momento).', true);
+      }
+      setInterval(runAutoSyncCycle, AUTO_SYNC_MS);
     }
   });
 })();
