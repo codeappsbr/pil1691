@@ -33,13 +33,19 @@
       </div>
 
       <nav class="nav" id="nav">
-        <button class="nav-item active" data-page="painel"><span class="nav-icon">⌂</span><span>Painel</span></button>
-        <button class="nav-item" data-page="nova-saida"><span class="nav-icon">↗</span><span>Nova saída</span></button>
-        <button class="nav-item" data-page="historico"><span class="nav-icon">☰</span><span>Histórico</span></button>
-        <button class="nav-item" data-page="motoristas"><span class="nav-icon">👤</span><span>Motoristas</span></button>
-        <button class="nav-item" data-page="manutencao"><span class="nav-icon">⚙</span><span>Manutenção</span></button>
+        <button class="nav-item active" data-page="painel"><span
+            class="nav-icon">&#8962;</span><span>Painel</span></button>
+        <button class="nav-item" data-page="nova-saida"><span class="nav-icon">&#8599;</span><span>Nova
+            sa&iacute;da</span></button>
+        <button class="nav-item" data-page="historico"><span
+            class="nav-icon">&#9776;</span><span>Hist&oacute;rico</span></button>
+        <button class="nav-item" data-page="motoristas"><span
+            class="nav-icon">&#128100;</span><span>Motoristas</span></button>
+        <button class="nav-item" data-page="manutencao"><span
+            class="nav-icon">&#9881;</span><span>Manuten&ccedil;&atilde;o</span></button>
         <button class="nav-item" data-page="multas"><span class="nav-icon">!</span><span>Multas</span></button>
-        <button class="nav-item" data-page="config"><span class="nav-icon">⛭</span><span>Configurações</span></button>
+        <button class="nav-item" data-page="config"><span
+            class="nav-icon">&#9881;</span><span>Configura&ccedil;&otilde;es</span></button>
       </nav>
 
       <div class="sidebar-foot">
@@ -69,8 +75,7 @@
             <p class="clock-label">Agora</p>
             <p class="clock-value" id="liveClock">--:--</p>
           </div>
-          <button class="btn btn-primary btn-sm" id="quickExitBtn">+ <span class="quick-exit-label">Registrar
-              saída</span></button>
+          <button class="btn btn-primary btn-sm" id="quickExitBtn">+ Registrar saída</button>
         </div>
       </header>
 
@@ -78,7 +83,7 @@
 
         <!-- PAINEL -->
         <section class="page active" id="page-painel">
-          <div class="alert-stack" id="alertStack" role="status" aria-live="polite"></div>
+          <div class="alert-stack" id="alertStack"></div>
 
           <div class="stats-grid">
             <div class="stat-card">
@@ -89,7 +94,7 @@
             <div class="stat-card">
               <p class="stat-label">Saídas em aberto</p>
               <p class="stat-value" id="statOpen">0</p>
-              <p class="stat-meta">Encerradas na próxima saída</p>
+              <p class="stat-meta">Viagens sem fechamento</p>
             </div>
             <div class="stat-card stat-oil-card" id="statOilCard">
               <p class="stat-label">Próxima troca de óleo</p>
@@ -109,9 +114,9 @@
               <div class="panel-head">
                 <div>
                   <h3 class="panel-title">Saídas em aberto</h3>
-                  <p class="panel-sub">Ao registrar a próxima saída, o novo KM encerra automaticamente a anterior.</p>
+                  <p class="panel-sub">Informe o KM de chegada ao retornar para manter o KM base atualizado.</p>
                 </div>
-                <button class="btn btn-ghost btn-sm" data-goto="nova-saida">Nova saída</button>
+                <button class="btn btn-ghost btn-sm" id="btnQuickArrival">Registrar chegada</button>
               </div>
               <div class="table-wrap">
                 <table class="table">
@@ -175,51 +180,53 @@
           </div>
         </section>
 
-        <!-- NOVA SAÍDA (UNIFICADA) -->
+        <!-- NOVA SAÍDA -->
         <section class="page" id="page-nova-saida">
           <div class="page-header">
             <div>
               <p class="eyebrow">Registro de uso</p>
-              <h3 class="page-heading">Registrar nova saída</h3>
-              <p class="page-lead">Informe o KM atual do painel para encerrar automaticamente a saída anterior (se
-                houver) e iniciar a sua.</p>
+              <h3 class="page-heading">Nova saída</h3>
+              <p class="page-lead">Registre a saída do veículo. Data e hora de saída são preenchidas com o momento
+                atual. O KM atual/base fica bloqueado e a seção de chegada é apenas consulta visual.</p>
             </div>
           </div>
 
           <div class="form-layout">
             <div class="panel">
-              <div class="trip-summary" id="saidaContextoAnterior">
-                <p class="muted">Verificando última saída registrada...</p>
-              </div>
+              <div id="saidaStatusBox" class="info-box" style="margin-bottom:18px;"></div>
 
               <form id="formNovaSaida" class="form" novalidate>
+                <input type="hidden" id="saidaTripId" />
                 <div class="form-grid">
                   <label class="field">
                     <span>Motorista <span class="req">*</span></span>
                     <input type="text" id="saidaMotorista" list="listaMotoristas" required
                       placeholder="Digite o nome do motorista" autocomplete="off" />
                     <datalist id="listaMotoristas"></datalist>
-                    <small class="hint">Motoristas ativos aparecem na sugestão.</small>
-                  </label>
-                  <label class="field">
-                    <span>KM inicial (bloqueado)</span>
-                    <input type="number" id="saidaKmInicial" min="0" step="0.1" readonly />
-                    <small class="hint" id="kmInicialHint">Último KM registrado no sistema.</small>
+                    <small class="hint">Digite o nome manualmente. A lista sugere nomes já informados.</small>
                   </label>
                   <label class="field field-full">
-                    <span>KM atual do painel (nova saída) <span class="req">*</span></span>
-                    <input type="number" id="saidaKmAtualNovo" min="0" step="0.1" required placeholder="Ex.: 191050" />
-                    <small class="hint" id="kmNovoHint">Substitui o KM inicial bloqueado após registrar e encerra o
-                      trajeto anterior no histórico/Sheets.</small>
+                    <span>Novo KM (substitui a base)</span>
+                    <div class="input-with-action">
+                      <input type="number" id="novoKm" min="0" step="0.1"
+                        placeholder="Informe o novo KM de chegada/final" />
+                      <button type="button" class="btn btn-secondary btn-xs" id="btnAtualizarKm">Atualizar KM</button>
+                    </div>
+                    <small class="hint">Digite o novo KM e clique em “Atualizar KM” (ou pressione Enter). </small>
+                  </label>
+                  <label class="field">
+                    <span>KM atual (base / bloqueado)</span>
+                    <input type="number" id="saidaKmInicial" min="0" step="0.1" readonly />
+                    <small class="hint" id="kmInicialHint">KM fixo bloqueado.</small>
                   </label>
                   <label class="field">
                     <span>Data da saída <span class="req">*</span></span>
-                    <input type="date" id="saidaData" required />
+                    <input type="date" id="saidaData" data-auto="true" required />
                   </label>
                   <label class="field">
                     <span>Hora da saída <span class="req">*</span></span>
                     <div class="input-with-action">
-                      <input type="time" id="saidaHora" required />
+                      <input type="time" id="saidaHora" data-auto="true" required />
                       <button type="button" class="btn btn-ghost btn-xs" id="btnAgoraSaida">Agora</button>
                     </div>
                   </label>
@@ -255,33 +262,84 @@
                       destino.</small>
                   </label>
                   <label class="field field-full">
-                    <span>Observações</span>
+                    <span>Observações da saída</span>
                     <textarea id="saidaObs" rows="3"
-                      placeholder="Ex.: levar equipamento Y, passagem no fornecedor, etc."></textarea>
+                      placeholder="Ex.: levou equipamento Y, horário combinado, etc."></textarea>
                   </label>
+
+                  <div class="form-actions">
+                    <button type="submit" class="btn btn-primary" id="btnSalvarSaida">Salvar saída</button>
+                    <button type="button" class="btn btn-ghost" id="btnLimparSaida">Limpar</button>
+                  </div>
                 </div>
 
-                <div class="form-actions">
-                  <button type="submit" class="btn btn-primary" id="btnSalvarSaida">Confirmar saída</button>
-                  <button type="button" class="btn btn-ghost" id="btnLimparSaida">Limpar</button>
+                <div class="route-change-box" style="margin-top:4px;">
+
+                  <!-- 
+                  <div class="route-change-head">
+                    <div>
+                      <p class="route-change-title">Chegada / fechamento da saída (consulta)</p>
+                      <p class="route-change-sub">Bloqueado: exibe os dados de retorno da saída atualmente registrada.
+                        Para registrar a chegada, use o botão “Registrar chegada” no Painel ou no Histórico.</p>
+                    </div>
+                  </div>
+                  
+
+                  <div class="route-change-body show" style="display:block;">
+                    <div class="form-grid">
+                      <label class="field">
+                        <span>Data de chegada</span>
+                        <input type="date" id="saidaDataChegada" readonly />
+                      </label>
+                      <label class="field">
+                        <span>Hora de chegada</span>
+                        <input type="time" id="saidaHoraChegada" readonly />
+                      </label>
+                      <label class="field">
+                        <span>KM de chegada / final *</span>
+                        <input type="number" id="saidaKmFinal" min="0" step="0.1" readonly placeholder="—" />
+                      </label>
+                      <label class="field">
+                        <span>KM percorrido (automático)</span>
+                        <input type="number" id="saidaKmPercorrido" step="0.1" readonly placeholder="0,0" />
+                      </label>
+                      <label class="field field-full">
+                        <span>Observações da chegada</span>
+                        <textarea id="saidaObsChegada" rows="3" readonly placeholder="—"></textarea>
+                      </label>
+                    </div>
+                  </div>
                 </div>
+
+                -->
+
+                  <div class="total-box" id="totalBoxSaida">
+                    <div class="total-row"><span>KM atual (base)</span><strong id="totalKmBase">0,0 km</strong></div>
+                    <div class="total-row"><span>KM de chegada informado</span><strong id="totalKmChegada">—</strong>
+                    </div>
+                    <div class="total-row total-row-main"><span>Total percorrido</span><strong
+                        id="totalKmPercorrido">—</strong></div>
+                  </div>
+
               </form>
             </div>
 
             <div class="panel panel-soft">
-              <h4 class="panel-title">Como funciona o fluxo unificado</h4>
+              <h4 class="panel-title">Como usar esta tela</h4>
               <ul class="checklist">
-                <li><span class="check">1</span><span>O campo <strong>KM inicial (bloqueado)</strong> mostra o último KM
-                    gravado no sistema.</span></li>
-                <li><span class="check">2</span><span>Ao digitar o <strong>KM atual do painel</strong>, a saída anterior
-                    (se estiver aberta) é fechada com esse KM no histórico e no Google Sheets.</span></li>
-                <li><span class="check">3</span><span>A sua saída é aberta já com esse novo KM e ele passa a ser o KM
-                    inicial bloqueado para o próximo motorista.</span></li>
+                <li><span class="check">1</span><span><strong>Data e hora de saída</strong> são preenchidas
+                    automaticamente com o relógio atual (você pode ajustar manualmente).</span></li>
+                <li><span class="check">2</span><span><strong>KM atual (base)</strong> é bloqueado: é o KM fixo da
+                    última chegada registrada.</span></li>
+                <li><span class="check">3</span><span>Digite o <strong>Novo KM</strong> e clique em <strong>Atualizar
+                      KM</strong>: ele substitui a base bloqueada e fecha a saída em aberto, se houver.</span></li>
+                <li><span class="check">4</span><span>A seção de <strong>chegada/fechamento</strong> é somente consulta
+                    visual do retorno já registrado.</span></li>
               </ul>
               <div class="info-box">
-                <p class="info-box-title">Por que isso importa?</p>
-                <p class="info-box-text">Garante continuidade do odômetro e vincula cada período de uso ao motorista
-                  responsável para multas e manutenções.</p>
+                <p class="info-box-title">KM inicial injetado pelo final</p>
+                <p class="info-box-text">Ao registrar a chegada, o KM final informado passa a ser o KM atual/base da
+                  próxima saída, sucessivamente.</p>
               </div>
             </div>
           </div>
@@ -419,7 +477,7 @@
               <div class="panel-head">
                 <div>
                   <h3 class="panel-title">Motoristas cadastrados</h3>
-                  <p class="panel-sub">Apenas ativos aparecem na sugestão de saída.</p>
+                  <p class="panel-sub">Apenas ativos aparecem na seleção de saída.</p>
                 </div>
               </div>
               <div class="table-wrap">
@@ -454,14 +512,15 @@
             </div>
           </div>
 
-          <div class="oil-alert-banner" id="oilAlertBanner" role="status" aria-live="polite"></div>
+          <div class="oil-alert-banner" id="oilAlertBanner"></div>
 
           <div class="grid-2">
             <div class="panel">
               <div class="panel-head">
                 <div>
                   <h3 class="panel-title">Configurar alertas</h3>
-                  <p class="panel-sub">Defina os intervalos do Classic 2015 para o sistema avisar automaticamente.</p>
+                  <p class="panel-sub">Defina os intervalos do Classic 2015 para o sistema avisar automaticamente. O
+                    alerta de óleo aparece no Painel e no topo desta página.</p>
                 </div>
               </div>
               <form id="formConfigManutencao" class="form" novalidate>
@@ -573,6 +632,7 @@
             <div class="panel-head">
               <div>
                 <h3 class="panel-title">Histórico de manutenções</h3>
+                <p class="panel-sub">Registros de troca de óleo, revisões e serviços.</p>
               </div>
             </div>
             <div class="table-wrap">
@@ -602,9 +662,10 @@
         <section class="page" id="page-multas">
           <div class="page-header">
             <div>
-              <p class="eyebrow">Infrações</p>
-              <h3 class="page-heading">Multas e identificação</h3>
-              <p class="page-lead">Vincule infrações ao motorista responsável pela data e hora da ocorrência.</p>
+              <p class="eyebrow">Responsabilização</p>
+              <h3 class="page-heading">Multas e ocorrências</h3>
+              <p class="page-lead">Registre multas e vincule ao motorista. O sistema sugere o responsável com base no
+                período da saída.</p>
             </div>
           </div>
 
@@ -612,53 +673,55 @@
             <div class="panel">
               <div class="panel-head">
                 <div>
-                  <h3 class="panel-title">Registrar / editar multa</h3>
+                  <h3 class="panel-title">Registrar multa</h3>
+                  <p class="panel-sub">Use data/hora da infração para localizar a saída correspondente.</p>
                 </div>
               </div>
               <form id="formMulta" class="form" novalidate>
                 <input type="hidden" id="multaId" />
                 <div class="form-grid">
                   <label class="field">
-                    <span>Data <span class="req">*</span></span>
+                    <span>Data da infração <span class="req">*</span></span>
                     <input type="date" id="multaData" required />
                   </label>
                   <label class="field">
-                    <span>Hora</span>
+                    <span>Hora da infração</span>
                     <input type="time" id="multaHora" />
                   </label>
                   <label class="field field-full">
                     <span>Local</span>
-                    <input type="text" id="multaLocal" placeholder="Rua / avenida / rodovia" />
+                    <input type="text" id="multaLocal" placeholder="Local da infração" />
                   </label>
                   <label class="field">
                     <span>Valor (R$)</span>
-                    <input type="number" id="multaValor" min="0" step="0.01" placeholder="0,00" />
+                    <input type="number" id="multaValor" min="0" step="0.01" />
                   </label>
                   <label class="field">
                     <span>Pontos</span>
-                    <input type="number" id="multaPontos" min="0" step="1" placeholder="0" />
+                    <input type="number" id="multaPontos" min="0" step="1" />
                   </label>
                   <label class="field field-full">
-                    <span>Descrição</span>
-                    <input type="text" id="multaDescricao" placeholder="Ex.: Excesso de velocidade" />
-                  </label>
-                  <label class="field field-full">
-                    <span>Sugestão automática por histórico</span>
-                    <div class="suggestion-box" id="multaSugestao">Informe data e hora para buscar o motorista do
-                      período.</div>
+                    <span>Descrição / auto de infração</span>
+                    <input type="text" id="multaDescricao" placeholder="Ex.: Excesso de velocidade - AIT 000000" />
                   </label>
                   <label class="field">
                     <span>Motorista responsável</span>
-                    <input type="text" id="multaMotorista" list="listaMotoristas" placeholder="Nome do motorista" />
+                    <select id="multaMotorista"></select>
                   </label>
                   <label class="field">
                     <span>Situação</span>
                     <select id="multaSituacao">
                       <option value="Pendente">Pendente</option>
                       <option value="Em identificação">Em identificação</option>
-                      <option value="Identificada">Identificada</option>
+                      <option value="Assumida">Assumida</option>
+                      <option value="Recorrida">Recorrida</option>
                       <option value="Paga">Paga</option>
                     </select>
+                  </label>
+                  <label class="field field-full">
+                    <span>Sugestão do sistema</span>
+                    <div class="suggestion-box" id="multaSugestao">Informe data e hora para sugerir o motorista com base
+                      nas saídas.</div>
                   </label>
                   <label class="field field-full">
                     <span>Observações</span>
@@ -676,6 +739,7 @@
               <div class="panel-head">
                 <div>
                   <h3 class="panel-title">Multas registradas</h3>
+                  <p class="panel-sub">Acompanhe a responsabilização.</p>
                 </div>
               </div>
               <div class="table-wrap">
@@ -705,9 +769,9 @@
         <section class="page" id="page-config">
           <div class="page-header">
             <div>
-              <p class="eyebrow">Sistema e sincronização</p>
+              <p class="eyebrow">Integração</p>
               <h3 class="page-heading">Configurações</h3>
-              <p class="page-lead">Gerencie veículo, Google Sheets (Apps Script), backup e QR Code.</p>
+              <p class="page-lead">Conecte ao Google Sheets, defina o endereço base e gere o link/QR Code de acesso.</p>
             </div>
           </div>
 
@@ -715,92 +779,128 @@
             <div class="panel">
               <div class="panel-head">
                 <div>
-                  <h3 class="panel-title">Veículo e Google Sheets</h3>
+                  <h3 class="panel-title">Google Sheets (banco de dados)</h3>
+                  <p class="panel-sub">Cole a URL do Web App do Google Apps Script para registrar tudo na planilha.</p>
                 </div>
               </div>
               <form id="formConfig" class="form" novalidate>
                 <div class="form-grid">
-                  <label class="field">
-                    <span>Empresa</span>
-                    <input type="text" id="cfgEmpresa" />
+                  <label class="field field-full">
+                    <span>URL do Web App (Apps Script)</span>
+                    <input type="url" id="cfgSheetsUrl" placeholder="https://script.google.com/macros/s/.../exec" />
+                    <small class="hint">Se vazio, o sistema salva localmente neste navegador (modo local).</small>
+                  </label>
+                  <label class="field field-full">
+                    <span>Endereço base / origem padrão</span>
+                    <input type="text" id="cfgBaseAddress"
+                      placeholder="Ex.: Sede Grupo R Carvalho, Rua..., Cidade - UF" />
+                    <small class="hint">Usado como ponto de partida no cálculo de distância.</small>
                   </label>
                   <label class="field">
-                    <span>Veículo</span>
-                    <input type="text" id="cfgVeiculo" />
+                    <span>Nome da empresa</span>
+                    <input type="text" id="cfgEmpresa" placeholder="Grupo R Carvalho" />
+                  </label>
+                  <label class="field">
+                    <span>Identificação do veículo</span>
+                    <input type="text" id="cfgVeiculo" placeholder="Classic 2015 1.0" />
                   </label>
                   <label class="field">
                     <span>Placa</span>
-                    <input type="text" id="cfgPlaca" placeholder="ABC-1234" />
+                    <input type="text" id="cfgPlaca" placeholder="ABC-0D00" />
                   </label>
                   <label class="field">
                     <span>Modo de operação</span>
                     <select id="cfgModo">
-                      <option value="auto">Automático (local + Sheets)</option>
-                      <option value="local">Somente local</option>
-                      <option value="sheets">Somente Sheets</option>
+                      <option value="auto">Automático (Sheets se configurado)</option>
+                      <option value="local">Somente local (navegador)</option>
+                      <option value="sheets">Somente Google Sheets</option>
                     </select>
-                  </label>
-                  <label class="field field-full">
-                    <span>Origem padrão / base</span>
-                    <input type="text" id="cfgBaseAddress" placeholder="Ex.: Sede Grupo R Carvalho, Teresina - PI" />
-                  </label>
-                  <label class="field field-full">
-                    <span>URL do Web App (Google Apps Script)</span>
-                    <input type="url" id="cfgSheetsUrl" placeholder="https://script.google.com/macros/s/.../exec" />
                   </label>
                 </div>
                 <div class="form-actions">
                   <button type="submit" class="btn btn-primary">Salvar configurações</button>
-                  <button type="button" class="btn btn-secondary" id="btnTestSheets">Testar conexão</button>
-                  <button type="button" class="btn btn-secondary" id="btnPullSheets">Baixar da planilha</button>
-                  <button type="button" class="btn btn-secondary" id="btnPushSheets">Enviar dados locais</button>
+                  <button type="button" class="btn btn-secondary" id="btnTestConnection">Testar conexão</button>
+                  <button type="button" class="btn btn-ghost" id="btnSyncNow">Atualizar da planilha</button>
+                  <button type="button" class="btn btn-ghost" id="btnPushLocal">Enviar dados locais ↑</button>
                 </div>
-                <p class="sync-status" id="syncStatus">Aguardando ação.</p>
+                <p class="sync-status" id="syncStatus">Modo local ativo.</p>
               </form>
             </div>
 
             <div class="panel">
               <div class="panel-head">
+                <!--
                 <div>
-                  <h3 class="panel-title">QR Code e Backup JSON</h3>
+                  <h3 class="panel-title">QR Code de acesso</h3>
+                  <p class="panel-sub">Aponte a câmera do celular para abrir o sistema direto na tela de saída.</p>
                 </div>
               </div>
+
+              ----------------------------------------------
+              
               <div class="qr-box">
                 <div class="qr-image-wrap">
-                  <img id="qrImage" class="qr-image" alt="QR Code do sistema" />
+                  <img id="qrImage" alt="QR Code para abrir o sistema" class="qr-image" />
                 </div>
                 <div class="qr-info">
-                  <p class="qr-label">Link direto para o painel do veículo</p>
+                  <p class="qr-label">Link de acesso (saída rápida)</p>
                   <div class="qr-link-row">
-                    <input type="text" id="qrUrlInput" readonly />
-                    <button type="button" class="btn btn-secondary btn-xs" id="btnCopyQr">Copiar</button>
+                    <input type="text" id="qrLink" readonly />
+                    <button type="button" class="btn btn-secondary btn-sm" id="btnCopyLink">Copiar</button>
                   </div>
+                  <p class="hint">Imprima e cole no painel do carro. Ao escanear, o motorista cai direto na tela "Nova
+                    saída".</p>
                   <div class="form-actions">
-                    <button type="button" class="btn btn-secondary btn-sm" id="btnExportJson">Exportar JSON</button>
-                    <label class="btn btn-secondary btn-sm file-btn">
-                      Importar JSON
-                      <input type="file" id="importJsonInput" accept="application/json" hidden />
-                    </label>
-                    <button type="button" class="btn btn-ghost btn-danger-ghost btn-sm" id="btnResetLocal">Limpar
-                      local</button>
+                    <button type="button" class="btn btn-ghost btn-sm" id="btnRefreshQr">Atualizar QR</button>
+                    <button type="button" class="btn btn-ghost btn-sm" id="btnPrintQr">Imprimir QR</button>
                   </div>
                 </div>
               </div>
-            </div>
-          </div>
+            
+
+                <div class="info-box" style="margin-top:16px;">
+                  <p class="info-box-title">Como publicar</p>
+                  <p class="info-box-text">Hospede esta pasta em um link fixo (ex.: GitHub Pages, Netlify ou servidor
+                    interno). Depois gere o QR Code com esse link. O QR Code acima usa o endereço atual da página.</p>
+                </div>
+
+                
+              </div>
+              -->
+
+              </div>
+
+              <div class="panel">
+                <div class="panel-head">
+                  <div>
+                    <h3 class="panel-title">Dados e backup</h3>
+                    <p class="panel-sub">Exportação local para segurança.</p>
+                  </div>
+                </div>
+                <div class="form-actions">
+                  <button type="button" class="btn btn-secondary" id="btnExportJson">Exportar backup (JSON)</button>
+                  <label class="btn btn-ghost file-btn">
+                    Importar backup
+                    <input type="file" id="importJsonInput" accept="application/json" hidden />
+                  </label>
+                  <button type="button" class="btn btn-danger-ghost" id="btnClearLocal">Limpar dados locais</button>
+                </div>
+                <p class="hint" style="margin-top:10px;">O "Limpar dados locais" não apaga a planilha do Google Sheets,
+                  apenas o cache deste navegador.</p>
+              </div>
         </section>
 
       </main>
 
       <footer class="footer">
-        <span id="footerVehicle">Grupo R Carvalho · Classic 2015 1.0</span>
-        <span id="footerSync">Pronto</span>
+        <span>Grupo R Carvalho · Sistema de Controle de Veículo</span>
+        <span id="footerSync">Dados salvos localmente</span>
       </footer>
     </div>
   </div>
 
-  <div class="toast-container" id="toastContainer" aria-live="polite"></div>
-  <script src="app.js" defer></script>
+  <div class="toast-container" id="toastContainer"></div>
+  <script src="app.js"></script>
 </body>
 
 </html>
