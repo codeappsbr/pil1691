@@ -1807,7 +1807,7 @@
     const tick = () => {
       const d = new Date();
       const el = $('liveClock');
-      if (el) el.textContent = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+      if (el) el.textContent = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' });
     };
     tick();
     setInterval(tick, 15000);
