@@ -695,7 +695,6 @@ function normalizeFromSheets(raw) {
 
     return { drivers, trips, maintenances, fines, config };
   }
-
   function dataSignature(data) {
     return JSON.stringify({
       drivers: data.drivers,
