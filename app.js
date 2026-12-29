@@ -593,7 +593,7 @@
   }
 
 
-  function normalizeFromSheets(raw) {
+function normalizeFromSheets(raw) {
     const drivers = Array.isArray(raw.Motoristas) ? raw.Motoristas.map(r => ({
       id: asStr(r.id),
       nome: asStr(r.nome),
@@ -617,9 +617,6 @@
       dataSaida: normalizeSheetDate(r.dataSaida),
       horaSaida: normalizeSheetTime(r.horaSaida),
       kmInicial: asNum(r.kmInicial),
-
-      kmAtual: recalcKmAtualFromTrips(trips, hasVal(cfgRaw.kmAtual) ? toNumber(cfgRaw.kmAtual) : 0),
-
       origem: asStr(r.origem),
       destino: asStr(r.destino),
       finalidade: asStr(r.finalidade),
@@ -680,7 +677,10 @@
       empresa: hasVal(cfgRaw.empresa) ? asStr(cfgRaw.empresa) : db.config.empresa,
       veiculo: hasVal(cfgRaw.veiculo) ? asStr(cfgRaw.veiculo) : db.config.veiculo,
       placa: hasVal(cfgRaw.placa) ? asStr(cfgRaw.placa) : db.config.placa,
-      kmAtual: hasVal(cfgRaw.kmAtual) ? toNumber(cfgRaw.kmAtual) : toNumber(db.config.kmAtual),
+      kmAtual: recalcKmAtualFromTrips(
+        trips,
+        hasVal(cfgRaw.kmAtual) ? toNumber(cfgRaw.kmAtual) : toNumber(db.config.kmAtual)
+      ),
       kmUltimaTrocaOleo: hasVal(cfgRaw.kmUltimaTrocaOleo) ? toNumber(cfgRaw.kmUltimaTrocaOleo) : toNumber(db.config.kmUltimaTrocaOleo),
       intervaloOleoKm: hasVal(cfgRaw.intervaloOleoKm) ? toNumber(cfgRaw.intervaloOleoKm) : toNumber(db.config.intervaloOleoKm),
       dataUltimaTrocaOleo: hasVal(cfgRaw.dataUltimaTrocaOleo) ? normalizeSheetDate(cfgRaw.dataUltimaTrocaOleo) : db.config.dataUltimaTrocaOleo,
