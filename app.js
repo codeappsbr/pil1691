@@ -36,7 +36,7 @@
     }
   }
 
-  const DEFAULT_SHEETS_URL = 'https://script.google.com/macros/s/AKfycbw0TZMDoTRhlY83cUl4CQP5advmJXFVcj9TfK6giBbG04Avyw2I-9Jg4mxrU4yjYG1W/exec';
+  const DEFAULT_SHEETS_URL = 'https://script.google.com/macros/s/AKfycbw1Jobairc7Gtnl8r7T-Zz8u-CdYL0uAKyLj4oDbeRGmuDFihbsKrdmG2m8TeHYUsM_qg/exec';
 
   const defaultConfig = {
     sheetsUrl: DEFAULT_SHEETS_URL,
